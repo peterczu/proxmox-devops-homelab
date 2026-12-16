@@ -683,3 +683,75 @@ kubectl rollout restart deployment/nginx-web -n web-lab
 ```
 
 The original imperative creation commands remain documented in Section 5. The manifests in this section provide the declarative configuration for future deployments.
+
+
+
+## 14. Kubernetes Self-Healing and Pod Replacement
+
+### Objective
+
+Demonstrate how Kubernetes maintains the desired number of application replicas when an individual Pod is deleted.
+
+### 1. Inspect the Deployment
+
+```bash
+kubectl get pods -n web-lab -o wide
+```
+
+The NGINX Deployment was running two replicas across separate worker nodes.
+
+### 2. Delete One Pod
+
+```bash
+kubectl delete pod nginx-web-84d9c97765-gjxml -n web-lab
+```
+
+This deletes only the individual Pod, not the Deployment or Service.
+
+### 3. Watch Kubernetes Replace the Pod
+
+```bash
+kubectl get pods -n web-lab -w
+```
+
+The replacement Pod was created automatically.
+
+### 4. Verify the Deployment and ReplicaSet
+
+```bash
+kubectl get deployment,replicaset,pods -n web-lab
+```
+
+Verified result:
+
+- Deployment desired replicas: 2
+- Deployment available replicas: 2
+- Active ReplicaSet desired replicas: 2
+- Active ReplicaSet ready replicas: 2
+- Replacement Pod: `nginx-web-84d9c97765-647w2`
+- Existing Pod: `nginx-web-84d9c97765-ltn6k`
+
+### 5. Understanding Kubernetes Self-Healing
+
+The Deployment declares the desired number of replicas.
+
+The ReplicaSet controller continuously works to maintain that number of Pods.
+
+When a Pod is deleted:
+
+1. The ReplicaSet detects that the actual number of Pods is below the desired count.
+2. It creates a replacement Pod.
+3. The scheduler assigns the new Pod to a suitable node.
+4. The kubelet starts the Pod on that node.
+5. The Deployment returns to its desired replica count.
+
+### 6. Important Kubernetes Concepts
+
+- **Pod:** The smallest deployable workload unit.
+- **ReplicaSet:** Maintains the desired number of Pod replicas.
+- **Deployment:** Manages ReplicaSets and provides declarative updates and rollbacks.
+- **Self-healing:** Kubernetes controllers continuously reconcile actual state with desired state.
+
+### Key Lesson
+
+Deleting a Pod does not permanently remove an application managed by a Deployment. The ReplicaSet controller recreates it to maintain the declared desired state.
