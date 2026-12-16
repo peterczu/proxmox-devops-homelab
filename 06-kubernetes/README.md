@@ -755,3 +755,235 @@ When a Pod is deleted:
 ### Key Lesson
 
 Deleting a Pod does not permanently remove an application managed by a Deployment. The ReplicaSet controller recreates it to maintain the declared desired state.
+
+
+
+---
+
+## 15. Kubernetes Rolling Updates and Rollbacks
+
+### 15.1 Overview
+
+Kubernetes Deployments support rolling updates, allowing an application to move from one container image version to another without manually deleting and recreating the application.
+
+If an update needs to be reversed, Kubernetes also provides a rollback mechanism that restores a previously recorded Deployment revision.
+
+In this lab, we tested both capabilities using the NGINX application in the `web-lab` namespace.
+
+### 15.2 Inspect the Deployment Update Strategy
+
+Before updating the application, we inspected the Deployment:
+
+```bash
+kubectl describe deployment nginx-web -n web-lab
+```
+
+The Deployment used the `RollingUpdate` strategy:
+
+- `maxSurge: 25%`
+- `maxUnavailable: 25%`
+
+With two desired replicas:
+
+- `maxSurge` allows Kubernetes to create up to one additional Pod above the desired replica count.
+- `maxUnavailable` rounds down to zero, meaning Kubernetes aims to keep both desired replicas available during the update.
+
+Actual rollout progress depends on Pod readiness and cluster conditions.
+
+### 15.3 Perform a Rolling Update
+
+The original NGINX image was:
+
+```text
+nginx:1.27
+```
+
+We updated it to:
+
+```text
+nginx:1.28
+```
+
+Command executed through Ansible:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl set image deployment/nginx-web nginx=nginx:1.28 -n web-lab"
+```
+
+Monitor the rollout:
+
+```bash
+kubectl rollout status deployment/nginx-web -n web-lab
+```
+
+Verify the Deployment:
+
+```bash
+kubectl get deployment nginx-web -n web-lab
+```
+
+Inspect ReplicaSets and Pods:
+
+```bash
+kubectl get rs,pods -n web-lab -o wide
+```
+
+**Verified result:**
+
+- Deployment desired replicas: 2
+- Deployment available replicas: 2
+- Updated image: `nginx:1.28`
+- Active ReplicaSet: `nginx-web-847595d668`
+- Two application Pods were running across the worker nodes.
+
+### 15.4 Test the Application After the Update
+
+We used a temporary test client Pod to access the application through the Kubernetes Service:
+
+```bash
+kubectl exec nginx-test-client -n web-lab -- \
+  curl -sS http://nginx-service
+```
+
+Successful response:
+
+```text
+Hello from Kubernetes!
+Served by: nginx-web-847595d668-5hb4t
+```
+
+This confirmed that the application remained accessible through the Service after the image update.
+
+### 15.5 Inspect Deployment Rollout History
+
+Kubernetes maintains Deployment revisions, allowing us to inspect previous versions of the Pod template.
+
+Command:
+
+```bash
+kubectl rollout history deployment/nginx-web -n web-lab
+```
+
+Verified revision history:
+
+```text
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+3         <none>
+4         <none>
+5         <none>
+6         <none>
+```
+
+We inspected revision 5:
+
+```bash
+kubectl rollout history deployment/nginx-web -n web-lab --revision=5
+```
+
+Revision 5 contained:
+
+- Image: `nginx:1.27`
+- ConfigMap: `nginx-custom-page`
+- Mount path: `/etc/nginx/conf.d/default.conf`
+- Read-only ConfigMap mount using `subPath: default.conf`
+
+This confirmed that revision 5 contained the earlier NGINX image and our custom application configuration.
+
+### 15.6 Roll Back to Revision 5
+
+We explicitly restored revision 5:
+
+```bash
+kubectl rollout undo deployment/nginx-web -n web-lab --to-revision=5
+```
+
+Ansible command:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl rollout undo deployment/nginx-web -n web-lab --to-revision=5"
+```
+
+Monitor the rollback:
+
+```bash
+kubectl rollout status deployment/nginx-web -n web-lab
+```
+
+Verify the Deployment:
+
+```bash
+kubectl get deployment nginx-web -n web-lab
+```
+
+Inspect ReplicaSets and Pods:
+
+```bash
+kubectl get rs,pods -n web-lab -o wide
+```
+
+**Verified result:**
+
+- Deployment image returned to `nginx:1.27`.
+- Desired replicas: 2.
+- Available replicas: 2.
+- The Deployment returned to the revision 5 configuration.
+
+### 15.7 Test the Application After Rollback
+
+We tested the application again through the Service:
+
+```bash
+kubectl exec nginx-test-client -n web-lab -- \
+  curl -sS http://nginx-service
+```
+
+The custom response remained available:
+
+```text
+Hello from Kubernetes!
+Served by: <nginx-pod-name>
+```
+
+This confirmed that the rollback preserved the custom NGINX configuration and Service connectivity.
+
+### 15.8 Understanding the kubectl apply Warning
+
+During rollback, Kubernetes displayed this warning:
+
+```text
+resource deployments/nginx-web was previously managed with 'kubectl apply'.
+Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation.
+```
+
+This happened because the Deployment had originally been managed using `kubectl apply`, while the image update was performed using `kubectl set image`.
+
+The warning does not mean the rollback failed. It indicates that the live Deployment specification and the last-applied configuration annotation may no longer match.
+
+Important distinctions:
+
+- **Live Deployment specification:** The current configuration stored in the cluster.
+- **Last-applied annotation:** The configuration last recorded by `kubectl apply`.
+- **Repository manifest:** The desired configuration we maintain in Git.
+
+For consistent declarative management, keep the repository manifest aligned with the intended application version and use `kubectl apply` for future manifest-based changes.
+
+### 15.9 Important Kubernetes Concepts
+
+- **Rolling update:** Gradually replaces application Pods with Pods using a new version.
+- **Deployment revision:** A recorded version of a Deployment's Pod template.
+- **Rollout history:** Shows the available Deployment revisions.
+- **Rollback:** Restores a previous Deployment revision.
+- **ReplicaSet reuse:** Kubernetes can reuse an existing ReplicaSet when restoring a previous Pod template.
+- **Declarative configuration:** The repository manifest should represent the intended application state.
+
+### Key Lesson
+
+A Kubernetes Deployment does more than maintain the desired number of application replicas. It also manages application updates and provides a mechanism for restoring a previously recorded version.
+
+Rolling updates and rollbacks are important capabilities for operating applications reliably in Kubernetes.
