@@ -565,3 +565,121 @@ Potential next steps:
 ---
 
 **Project direction:** Build a strong understanding of self-managed Kubernetes infrastructure before moving to managed Kubernetes. The purpose is to understand what the managed platform operates on our behalf.
+
+
+
+## 13. Declarative Kubernetes Deployment
+
+### Objective
+
+The initial NGINX application resources were created using imperative Kubernetes commands.
+
+This section introduces declarative management using YAML manifests stored in Git.
+
+The manifests are maintained in:
+
+```text
+06-kubernetes/manifests/
+├── nginx-configmap.yaml
+├── nginx-deployment.yaml
+└── nginx-service.yaml
+```
+
+### Manifest responsibilities
+
+| Manifest | Kubernetes resource | Purpose |
+|---|---|---|
+| nginx-configmap.yaml | ConfigMap | Stores custom NGINX configuration |
+| nginx-deployment.yaml | Deployment | Maintains two NGINX replicas |
+| nginx-service.yaml | Service | Provides stable internal access |
+
+### Deployment prerequisites
+
+The application namespace must exist before deploying the application resources.
+
+Create it if it does not already exist:
+
+```bash
+kubectl create namespace web-lab
+```
+
+The Deployment references the `nginx-custom-page` ConfigMap, so the ConfigMap must also exist before its Pods can start successfully.
+
+### Transfer manifests using Ansible
+
+The manifests are stored on the Ansible controller, while kubectl is configured on the Kubernetes control-plane VM.
+
+Transfer the directory:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=$HOME/proxmox-devops-homelab/06-kubernetes/manifests/ dest=/tmp/kubernetes-manifests/"
+```
+
+### Apply the manifests
+
+Run from the Ansible controller:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/kubernetes-manifests/"
+```
+
+Kubernetes reconciles the resources against the desired configuration defined in the YAML manifests.
+
+### Verify the deployment
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get configmap,deployment,service -n web-lab"
+```
+
+Verify the Pods:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pods -n web-lab -o wide"
+```
+
+### Imperative versus declarative management
+
+**Imperative management**
+
+Commands tell Kubernetes what action to perform.
+
+Example:
+
+```bash
+kubectl create deployment nginx-web \
+  --image=nginx:1.27 \
+  --replicas=2 \
+  --namespace=web-lab
+```
+
+**Declarative management**
+
+YAML manifests describe the desired state of resources.
+
+Example:
+
+```bash
+kubectl apply -f nginx-deployment.yaml
+```
+
+Declarative management makes configuration easier to review, version-control, reproduce and integrate into GitOps workflows.
+
+### Important operational note
+
+The Deployment uses a ConfigMap volume mounted with `subPath`.
+
+Changes to the ConfigMap are not automatically reflected in existing containers when using this mount method. Restart the Deployment when configuration changes need to take effect:
+
+```bash
+kubectl rollout restart deployment/nginx-web -n web-lab
+```
+
+The original imperative creation commands remain documented in Section 5. The manifests in this section provide the declarative configuration for future deployments.

@@ -1,0 +1,42 @@
+
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: nginx-web
+  namespace: web-lab
+  labels:
+    app: nginx-web
+
+spec:
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: nginx-web
+
+  template:
+    metadata:
+      labels:
+        app: nginx-web
+
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - containerPort: 80
+              protocol: TCP
+
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
+
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: nginx-custom-page
