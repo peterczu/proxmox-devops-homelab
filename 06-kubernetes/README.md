@@ -987,3 +987,628 @@ For consistent declarative management, keep the repository manifest aligned with
 A Kubernetes Deployment does more than maintain the desired number of application replicas. It also manages application updates and provides a mechanism for restoring a previously recorded version.
 
 Rolling updates and rollbacks are important capabilities for operating applications reliably in Kubernetes.
+
+
+
+
+# 16. Kubernetes Persistent Storage with Local Path Provisioner
+
+## 16.1 Objective
+
+This lab demonstrates Kubernetes persistent storage using Rancher Local Path Provisioner on the Proxmox Kubernetes cluster.
+
+The objectives are to understand:
+
+- StorageClasses
+- PersistentVolumes (PV)
+- PersistentVolumeClaims (PVC)
+- Dynamic volume provisioning
+- Pod-to-volume mounting
+- Data persistence beyond Pod deletion
+- The relationship between Kubernetes storage abstractions and physical worker-node storage
+
+**Scope:** This stage uses local worker-node storage. Shared NFS storage will be covered in a separate lab.
+
+## 16.2 Storage Architecture
+
+The storage flow is:
+
+`Pod → PVC → StorageClass → Local Path Provisioner → PV → Worker-node directory`
+
+The application requests storage through a PVC. Kubernetes uses the StorageClass to identify the provisioner, which dynamically creates a PV backed by a directory on a worker node.
+
+## 16.3 Prepare Worker Nodes
+
+Create the provisioner's base directory on both Kubernetes workers:
+
+```bash
+ansible k8s_workers -i ~/ansible-lab/inventory.ini \
+  -b -m file -a \
+  "path=/opt/local-path-provisioner state=directory owner=root group=root mode=0755"
+```
+
+## 16.4 Install Local Path Provisioner
+
+Download the official Rancher Local Path Provisioner v0.0.39 manifest:
+
+```bash
+curl -fL \
+  https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.39/deploy/local-path-storage.yaml \
+  -o /tmp/local-path-storage.yaml
+```
+
+Copy the manifest to the control plane:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -b -m copy -a \
+  "src=/tmp/local-path-storage.yaml dest=/tmp/local-path-storage.yaml owner=devops group=devops mode=0644"
+```
+
+Apply the manifest:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/local-path-storage.yaml"
+```
+
+Verify the provisioner:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pods -n local-path-storage -o wide"
+```
+
+Verify the StorageClass:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get storageclass"
+```
+
+StorageClass configuration:
+
+| Property | Value |
+|---|---|
+| Name | local-path |
+| Provisioner | rancher.io/local-path |
+| Reclaim policy | Delete |
+| Volume binding mode | WaitForFirstConsumer |
+
+The provisioner Pod runs in the `local-path-storage` namespace. Its running location does not mean every volume must be stored on that same worker.
+
+## 16.5 Create the Storage Namespace and PVC
+
+Manifest: `06-kubernetes/manifests/storage-pvc.yaml`
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: storage-lab
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: app-data
+  namespace: storage-lab
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+Copy the manifest:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -b -m copy -a \
+  "src=~/proxmox-devops-homelab/06-kubernetes/manifests/storage-pvc.yaml dest=/tmp/storage-pvc.yaml owner=devops group=devops mode=0644"
+```
+
+Apply it:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/storage-pvc.yaml"
+```
+
+Initially, the PVC remains Pending because the StorageClass uses `WaitForFirstConsumer`.
+
+This is expected. Kubernetes waits until a Pod consumes the claim and the scheduler selects a suitable node before provisioning the volume.
+
+## 16.6 Create the Storage Test Pod
+
+Manifest: `06-kubernetes/manifests/storage-test-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: storage-test
+  namespace: storage-lab
+spec:
+  containers:
+    - name: storage-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      volumeMounts:
+        - name: app-storage
+          mountPath: /data
+  volumes:
+    - name: app-storage
+      persistentVolumeClaim:
+        claimName: app-data
+```
+
+Copy the manifest:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -b -m copy -a \
+  "src=~/proxmox-devops-homelab/06-kubernetes/manifests/storage-test-pod.yaml dest=/tmp/storage-test-pod.yaml owner=devops group=devops mode=0644"
+```
+
+Apply it:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/storage-test-pod.yaml"
+```
+
+Verify the Pod, PVC and PV:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pods,pvc,pv -n storage-lab -o wide"
+```
+
+## 16.7 Understand the Dynamically Provisioned Volume
+
+The provisioner created the following PV:
+
+| Property | Verified value |
+|---|---|
+| PV name | pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a |
+| Namespace and claim | storage-lab/app-data |
+| Selected worker | k8s-worker-02 |
+| Capacity | 1Gi |
+| Access mode | ReadWriteOnce |
+| StorageClass | local-path |
+| Reclaim policy | Delete |
+| Volume source | HostPath |
+
+The actual directory on the selected worker is:
+
+```text
+/opt/local-path-provisioner/pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a_storage-lab_app-data
+```
+
+The PV has node affinity for `k8s-worker-02`. This ties the local volume to that worker.
+
+Inspect the PV:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl describe pv pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a"
+```
+
+## 16.8 Write and Read Persistent Data
+
+Write a test file inside the mounted volume:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec -n storage-lab storage-test -- sh -c 'echo Kubernetes persistent storage test > /data/test.txt'"
+```
+
+Read the file:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec -n storage-lab storage-test -- cat /data/test.txt"
+```
+
+Expected output:
+
+```text
+Kubernetes persistent storage test
+```
+
+## 16.9 Test Persistence After Pod Deletion
+
+Delete only the test Pod:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl delete pod storage-test -n storage-lab"
+```
+
+Verify that the PVC and PV still exist:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pvc,pv -n storage-lab"
+```
+
+Recreate the Pod using the same manifest:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/storage-test-pod.yaml"
+```
+
+Check its status:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pod storage-test -n storage-lab -o wide"
+```
+
+Read the original file again:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec -n storage-lab storage-test -- cat /data/test.txt"
+```
+
+**Verified result:** The recreated Pod successfully read the original file:
+
+```text
+Kubernetes persistent storage test
+```
+
+This demonstrates that the data survived deletion and recreation of the Pod.
+
+## 16.10 Verify the Physical Storage on the Worker
+
+Inspect the actual file directly on `k8s-worker-02`:
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m command -a \
+  "cat /opt/local-path-provisioner/pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a_storage-lab_app-data/test.txt"
+```
+
+Expected output:
+
+```text
+Kubernetes persistent storage test
+```
+
+This confirms that the Kubernetes volume is backed by an actual directory on the worker's disk.
+
+## 16.11 Important Storage Concepts
+
+### PersistentVolume (PV)
+
+A storage resource made available to Kubernetes. It represents the provisioned storage that a workload can use.
+
+### PersistentVolumeClaim (PVC)
+
+A workload's request for storage. The application references the PVC rather than directly managing the underlying storage directory.
+
+### StorageClass
+
+Defines the storage provisioner and the characteristics of storage that can be dynamically created.
+
+### Dynamic Provisioning
+
+The process through which Kubernetes provisions a PV automatically when a PVC requests storage and a consuming Pod triggers provisioning.
+
+### ReadWriteOnce (RWO)
+
+Allows a volume to be mounted read-write by one node at a time. It does not necessarily restrict the volume to a single Pod on that node.
+
+### WaitForFirstConsumer
+
+Delays volume provisioning until Kubernetes knows which node will run the consuming workload. This helps ensure that node-local storage is created on a suitable node.
+
+### Reclaim Policy: Delete
+
+With this StorageClass, deleting the PVC can result in deletion of the dynamically provisioned PV and its underlying local storage directory.
+
+**Important:** Do not delete the PVC casually when the data needs to be retained.
+
+## 16.12 Limitations of Local Path Storage
+
+This lab uses local storage on a Kubernetes worker.
+
+- The volume is tied to the worker where it was provisioned.
+- It is not shared storage across all Kubernetes workers.
+- It does not provide automatic data replication.
+- It does not provide high availability if the selected worker fails.
+- A replacement Pod cannot simply access that local directory from another worker.
+
+Local Path Provisioner automates local directory provisioning, but it does not turn local disks into shared storage.
+
+## 16.13 Local Storage vs Shared NFS Storage
+
+| Feature | Local Path | NFS |
+|---|---|---|
+| Storage location | Worker-local disk | Shared network storage |
+| Dynamic provisioning | Yes | Depends on provisioner |
+| Typical access mode | RWO | RWX |
+| Cross-worker access | No | Yes, when configured |
+| Node dependency | Tied to selected worker | Shared backend |
+| Main learning objective | Local persistent storage | Shared persistent storage |
+
+NFS will be the next storage stage. It will demonstrate shared storage access across Kubernetes workers using an RWX-capable volume.
+
+## 16.14 Lab Outcome
+
+Successfully:
+
+1. Prepared both Kubernetes worker nodes for local storage provisioning.
+2. Installed Rancher Local Path Provisioner v0.0.39.
+3. Created and inspected the `local-path` StorageClass.
+4. Created the `storage-lab` namespace and `app-data` PVC.
+5. Triggered dynamic PV provisioning by creating a consuming Pod.
+6. Confirmed that the PV was provisioned on `k8s-worker-02`.
+7. Mounted the PVC into the test Pod at `/data`.
+8. Wrote and read persistent data.
+9. Deleted the original Pod and recreated it.
+10. Verified that the original data survived.
+11. Inspected the physical storage directory on the worker.
+
+**Conclusion:** Kubernetes storage abstractions allow workloads to request persistent storage without directly managing the underlying directory. The provisioner handles the local provisioning, while the PV and PVC connect that storage to the workload.
+
+This completes the local persistent storage stage. Shared NFS storage is a separate stage.
+
+
+
+## 16. Additional Storage Experiments: Shared PVCs and Independent PVCs
+
+### 16.1 Objective
+
+After successfully testing persistent storage with Local Path Provisioner, additional experiments were performed to understand:
+
+- How multiple Pods can use the same PVC.
+- Why deleting and recreating a Pod does not delete persistent data.
+- How separate PVCs receive separate PVs.
+- How Kubernetes maps dynamically provisioned volumes to physical directories on a worker node.
+- How PVC node affinity influences Pod scheduling.
+
+### 16.2 Multiple Pods Using the Same PVC
+
+Two Pods were configured to reference the same PVC:
+
+- Pod `storage-test`
+- Pod `storage-test-2`
+- PVC `app-data`
+
+Both Pods mounted the claim at `/data`.
+
+A file was written from one Pod:
+
+```bash
+kubectl exec -n storage-lab storage-test -- \
+  sh -c 'echo Hello from Pod 1 > /data/puller.txt'
+```
+
+The second Pod could see the files in the same mounted directory:
+
+```bash
+kubectl exec -n storage-lab storage-test-2 -- ls /data/
+```
+
+Observed files:
+
+```text
+puller.txt
+test.txt
+```
+
+**Result:** Both Pods accessed the same underlying storage because they referenced the same PVC.
+
+This also demonstrated an important distinction about `ReadWriteOnce` (RWO):
+
+RWO means a volume can be mounted for read-write access by one node at a time. It does not mean that only one Pod can use the volume. Multiple Pods on the same node can use an RWO volume.
+
+### 16.3 Pod Without a PVC
+
+A third Pod named `storage-free` was created without a PVC or volume mount.
+
+The Pod was scheduled on `k8s-worker-01`, while the existing local PV was tied to `k8s-worker-02`.
+
+**Result:** A Pod without a PVC has no local PV node-affinity constraint. The scheduler can place it on any suitable node.
+
+The container still has its own writable ephemeral filesystem, but that storage is not backed by the persistent volume used in this lab.
+
+### 16.4 Creating a Second PVC
+
+A second claim named `app-data-2` was created.
+
+Unlike the first claim, this PVC requested a separate volume.
+
+The claim initially remained `Pending` because the StorageClass uses:
+
+```yaml
+volumeBindingMode: WaitForFirstConsumer
+```
+
+This delays volume provisioning and binding until a Pod actually consumes the claim.
+
+A third test Pod named `storage-test-3` was created to use `app-data-2`.
+
+After the Pod was scheduled, the second PVC became `Bound`.
+
+The PV list showed two separate volumes:
+
+| PV | PVC | Status |
+|---|---|---|
+| `pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a` | `storage-lab/app-data` | Bound |
+| `pvc-e9acbbf7-51c3-44a2-9bdf-66dc0b914fc9` | `storage-lab/app-data-2` | Bound |
+
+Both PVs were provisioned on `k8s-worker-02`.
+
+**Important:** Two different PVs do not necessarily mean two different physical disks. In this experiment, they were separate directories on the same worker filesystem.
+
+### 16.5 Testing Data Isolation Between PVCs
+
+A file was written from Pod 3, which uses `app-data-2`:
+
+```bash
+kubectl exec -n storage-lab storage-test-3 -- \
+  sh -c 'echo This data belongs to app-data-2 > /data/pvc2-only.txt'
+```
+
+The file was successfully read from Pod 3:
+
+```bash
+kubectl exec -n storage-lab storage-test-3 -- \
+  cat /data/pvc2-only.txt
+```
+
+Output:
+
+```text
+This data belongs to app-data-2
+```
+
+Next, an attempt was made to read the same file from Pod 1, which uses the original `app-data` PVC:
+
+```bash
+kubectl exec -n storage-lab storage-test -- \
+  cat /data/pvc2-only.txt
+```
+
+Expected result:
+
+```text
+cat: can't open '/data/pvc2-only.txt': No such file or directory
+```
+
+**Result:** The file was not visible from Pod 1 because the two Pods were using different PVCs and different PVs.
+
+This demonstrated that separate PVCs provide independent storage, even when their PVs are provisioned on the same worker node.
+
+### 16.6 Inspecting the Physical Storage Directories
+
+The Kubernetes storage objects were then connected to the actual directories on `k8s-worker-02`.
+
+The Local Path Provisioner base directory was:
+
+```text
+/opt/local-path-provisioner/
+```
+
+The first PV directory:
+
+```text
+pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a_storage-lab_app-data
+```
+
+Contents:
+
+```text
+puller.txt
+test.txt
+```
+
+The second PV directory:
+
+```text
+pvc-e9acbbf7-51c3-44a2-9bdf-66dc0b914fc9_storage-lab_app-data-2
+```
+
+Contents:
+
+```text
+pvc2-only.txt
+```
+
+The directories were inspected using Ansible from the controller VM:
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m command -a \
+  "ls -lah /opt/local-path-provisioner/"
+```
+
+To inspect an individual volume:
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m command -a \
+  "ls -lah /opt/local-path-provisioner/pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a_storage-lab_app-data"
+```
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m command -a \
+  "ls -lah /opt/local-path-provisioner/pvc-e9acbbf7-51c3-44a2-9bdf-66dc0b914fc9_storage-lab_app-data-2"
+```
+
+**Result:** The files written inside the Pods were physically present in the corresponding directories on the worker node.
+
+This connected the Kubernetes abstraction (PVC and PV) to the underlying Linux filesystem.
+
+### 16.7 Lessons Learned
+
+These experiments established the following:
+
+1. A PVC is a request for storage; it is not the physical storage itself.
+2. A PV represents the storage allocated to satisfy a claim.
+3. Multiple Pods can use the same PVC, subject to the volume's access mode and storage-driver capabilities.
+4. RWO means read-write access from one node at a time, not necessarily one Pod.
+5. Deleting a Pod does not automatically delete its PVC or PV.
+6. A new PVC can trigger dynamic provisioning of a separate PV.
+7. Separate PVCs can have independent data even when their PVs reside on the same worker.
+8. Local Path Provisioner creates directories on the selected worker's filesystem.
+9. Local PV node affinity influences where consuming Pods can be scheduled.
+10. Local persistent storage does not provide shared storage or high availability across worker nodes.
+
+### 16.8 Local Storage Architecture
+
+The experiment can be represented as:
+
+```text
+Kubernetes Cluster
+│
+├── storage-test
+│   └── PVC: app-data
+│       └── PV: pvc-4ee2ecc9...
+│           └── Worker 2 directory
+│               ├── test.txt
+│               └── puller.txt
+│
+├── storage-test-2
+│   └── PVC: app-data
+│       └── Same PV and directory
+│
+└── storage-test-3
+    └── PVC: app-data-2
+        └── PV: pvc-e9acbbf7...
+            └── Worker 2 directory
+                └── pvc2-only.txt
+```
+
+### 16.9 Next Learning Stage: NFS Shared Storage
+
+The next stage will introduce NFS-backed persistent storage.
+
+The objective is to understand how a shared storage system differs from node-local storage:
+
+- Local Path Provisioner stores data on a particular worker.
+- NFS provides shared storage that can be accessed by multiple workers.
+- Kubernetes can use an NFS-backed PV to provide shared storage to workloads across nodes, subject to the NFS configuration and access modes.
+
+This will extend the current understanding from local persistent storage to shared storage across the Kubernetes cluster.
