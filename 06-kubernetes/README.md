@@ -2398,3 +2398,297 @@ The homelab now demonstrates:
 - Manual PV recovery and rebinding to a new PVC.
 
 The practical experience provides a foundation for understanding how shared persistent storage works in managed Kubernetes environments such as Google Kubernetes Engine (GKE), where applications may need storage that is accessible independently of the worker node running a Pod.
+
+---
+
+# 18. Deploying an NGINX Application with Shared NFS Storage
+
+## Objective
+
+Build a Kubernetes application that uses shared NFS persistent storage.
+
+This lab combines several Kubernetes concepts:
+
+- Deployments and ReplicaSets
+- Multiple application replicas
+- PersistentVolumeClaims
+- NFS shared storage
+- ReadWriteMany (RWX)
+- Volume mounts and subPath
+- Kubernetes Services and DNS discovery
+- Cross-namespace communication
+- Self-healing and persistent application data
+
+The existing nginx-web application remains untouched. This lesson uses separate resources.
+
+## 18.1 Architecture
+
+The application consists of:
+
+- Deployment: nginx-nfs
+- Replicas: 2
+- Service: nginx-nfs-service
+- Namespace: web-lab
+- PVC: nfs-recovered-pvc
+- PV: nfs-shared-pv
+- NFS server: 192.168.8.132
+- NFS export: /srv/nfs/kubernetes
+
+Both NGINX replicas run on separate Kubernetes worker nodes and mount the same NFS-backed PVC.
+
+The website files are stored in the nginx-site subdirectory of the NFS export.
+
+Application flow:
+
+Client Pod -> Kubernetes Service -> NGINX Pod -> NFS-backed website content
+
+## 18.2 Create the website directory on NFS
+
+The existing nfs-recovery-test-pod already mounts nfs-recovered-pvc at /data.
+
+Create a dedicated directory:
+
+    kubectl exec -n web-lab nfs-recovery-test-pod -- mkdir -p /data/nginx-site
+
+Create the website:
+
+    kubectl exec -n web-lab nfs-recovery-test-pod -- sh -c 'printf "%s\n" "<h1>Hello from Kubernetes</h1>" "<p>This page is served by NGINX using shared NFS storage.</p>" > /data/nginx-site/index.html'
+
+Verify:
+
+    kubectl exec -n web-lab nfs-recovery-test-pod -- cat /data/nginx-site/index.html
+
+Verified content:
+
+    <h1>Hello from Kubernetes</h1>
+    <p>This page is served by NGINX using shared NFS storage.</p>
+
+The website content is stored on the NFS server, not in the recovery Pod's container filesystem.
+
+## 18.3 NGINX Deployment
+
+Manifest: manifests/nginx-nfs-deployment.yaml
+
+The Deployment creates two NGINX replicas using the same PVC.
+
+Important volume configuration:
+
+    volumeMounts:
+      - name: website-content
+        mountPath: /usr/share/nginx/html
+        subPath: nginx-site
+        readOnly: true
+
+    volumes:
+      - name: website-content
+        persistentVolumeClaim:
+          claimName: nfs-recovered-pvc
+
+Explanation:
+
+- claimName references the existing NFS-backed PVC.
+- subPath selects the nginx-site directory inside the shared volume.
+- mountPath specifies where that directory appears inside the NGINX container.
+- readOnly prevents the NGINX container from modifying the website through this mount.
+
+The mapping is:
+
+    NFS:
+    /srv/nfs/kubernetes/nginx-site
+
+    Container:
+    /usr/share/nginx/html
+
+The contents of nginx-site appear directly inside the NGINX document root.
+
+Apply the Deployment:
+
+    kubectl apply -f /tmp/nginx-nfs-deployment.yaml
+
+Verify:
+
+    kubectl get deployment nginx-nfs -n web-lab
+
+Verified result:
+
+    NAME        READY   UP-TO-DATE   AVAILABLE
+    nginx-nfs   2/2     2            2
+
+## 18.4 Verify replicas across worker nodes
+
+Command:
+
+    kubectl get pods -n web-lab -l app=nginx-nfs -o wide
+
+Both Pods reached Running and Ready status and were scheduled on different worker nodes.
+
+This demonstrated that both Kubernetes workers could access the same NFS-backed storage.
+
+Unlike local-path storage, the shared NFS filesystem is accessible from multiple nodes.
+
+## 18.5 Create the Kubernetes Service
+
+Manifest: manifests/nginx-nfs-service.yaml
+
+The Service provides a stable network endpoint for the NGINX replicas.
+
+Configuration:
+
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: nginx-nfs-service
+      namespace: web-lab
+    spec:
+      selector:
+        app: nginx-nfs
+      ports:
+        - name: http
+          port: 80
+          targetPort: 80
+      type: ClusterIP
+
+Apply:
+
+    kubectl apply -f /tmp/nginx-nfs-service.yaml
+
+Verified Service:
+
+    service/nginx-nfs-service   ClusterIP   10.108.57.215   <none>   80/TCP
+
+The Service selector matches Pods carrying the label app=nginx-nfs.
+
+Kubernetes maintains the matching backend endpoints through EndpointSlices.
+
+Verify:
+
+    kubectl get endpointslices -n web-lab -l kubernetes.io/service-name=nginx-nfs-service
+
+## 18.6 Test the application inside each NGINX Pod
+
+Test the first replica:
+
+    kubectl exec -n web-lab POD_NAME -- curl -s http://localhost
+
+Test the second replica:
+
+    kubectl exec -n web-lab POD_NAME -- curl -s http://localhost
+
+Both replicas returned the same website content.
+
+This verifies that each NGINX container can serve the shared website from its mounted NFS directory.
+
+## 18.7 Test Kubernetes Service discovery
+
+From a Pod in the same namespace, the Service can be accessed using its short DNS name:
+
+    curl http://nginx-nfs-service
+
+The full DNS name is:
+
+    nginx-nfs-service.web-lab.svc.cluster.local
+
+From another namespace, use the namespace-qualified name:
+
+    nginx-nfs-service.web-lab
+
+The fully qualified name also works:
+
+    nginx-nfs-service.web-lab.svc.cluster.local
+
+Cross-namespace test:
+
+    kubectl exec -n storage-lab storage-free -- wget -qO- http://nginx-nfs-service.web-lab.svc.cluster.local
+
+Verified result: the custom NGINX website was successfully served from a Pod in storage-lab.
+
+This demonstrates that namespaces provide logical separation but do not automatically prevent network communication between Pods. NetworkPolicies can be used to restrict traffic.
+
+## 18.8 Demonstrate Kubernetes self-healing
+
+The Deployment maintains a desired replica count of two.
+
+Delete one NGINX Pod:
+
+    kubectl delete pod POD_NAME -n web-lab
+
+The ReplicaSet controller detected that the actual replica count had fallen below the desired count and created a replacement Pod.
+
+Verify:
+
+    kubectl get pods -n web-lab -l app=nginx-nfs -o wide
+
+The replacement Pod received a new unique Pod identifier but remained managed by the same ReplicaSet because the Pod template had not changed.
+
+## 18.9 Verify persistent data after Pod replacement
+
+Read the website file from the replacement Pod:
+
+    kubectl exec -n web-lab NEW_POD_NAME -- cat /usr/share/nginx/html/index.html
+
+Verified content:
+
+    <h1>Hello from Kubernetes</h1>
+    <p>This page is served by NGINX using shared NFS storage.</p>
+
+The replacement Pod successfully mounted the existing PVC and served the original website content.
+
+No website files needed to be recreated or copied into the replacement container.
+
+This demonstrates the separation between application lifecycle and persistent data lifecycle.
+
+## 18.10 Final verified application state
+
+Deployment:
+
+    deployment.apps/nginx-nfs   2/2   2   2
+
+ReplicaSet:
+
+    replicaset.apps/nginx-nfs-6fbdc6bd45   2   2   2
+
+Pods:
+
+    nginx-nfs-6fbdc6bd45-n9wjd   1/1   Running
+    nginx-nfs-6fbdc6bd45-r7cql   1/1   Running
+
+Service:
+
+    service/nginx-nfs-service   ClusterIP   10.108.57.215   <none>   80/TCP
+
+PVC:
+
+    nfs-recovered-pvc   Bound
+
+The existing nginx-web Deployment and nginx-service remained healthy and untouched.
+
+## 18.11 Important concepts learned
+
+1. A Deployment stores the desired application state in Kubernetes.
+2. A ReplicaSet maintains the required number of Pods.
+3. The ReplicaSet uses its stored Pod template to recreate deleted Pods.
+4. A Pod replacement does not mean persistent data must be recreated.
+5. ReadWriteMany allows multiple Pods on different nodes to mount the same shared volume.
+6. subPath mounts a selected directory from a volume into a container.
+7. A read-only volume mount allows the application to consume shared content without modifying it through that mount.
+8. A Service provides a stable endpoint for changing Pod IP addresses.
+9. EndpointSlices track the Service's backend endpoints.
+10. Kubernetes DNS supports Service discovery within and across namespaces.
+11. Namespaces provide logical separation; NetworkPolicies provide network traffic restrictions.
+12. Kubernetes self-healing maintains the desired replica count.
+13. NFS separates the lifecycle of application containers from the lifecycle of website data.
+
+## 18.12 Local Path vs NFS
+
+| Feature | Local Path | NFS |
+|---|---|---|
+| Storage location | Local worker filesystem | Separate NFS server |
+| Access across nodes | Node-local | Shared across nodes |
+| Typical access mode in this lab | RWO | RWX |
+| Dynamic provisioning | Yes | Static PV in this lab |
+| Pod replacement | Data persists on its local PV | Data persists on NFS |
+| Multiple workers sharing the same files | Not provided by this local-path setup | Supported |
+
+Important: RWX describes the volume's access capability. It does not mean every application can safely write to the same files concurrently without application-level coordination.
+
+The NFS server used in this lab is a single point of failure. It is not a highly available storage architecture.
