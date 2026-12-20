@@ -1612,3 +1612,789 @@ The objective is to understand how a shared storage system differs from node-loc
 - Kubernetes can use an NFS-backed PV to provide shared storage to workloads across nodes, subject to the NFS configuration and access modes.
 
 This will extend the current understanding from local persistent storage to shared storage across the Kubernetes cluster.
+
+
+## 17. Kubernetes Shared Storage with NFS (RWX), Persistence and Recovery
+
+### 17.1 Lab Objective
+
+The objective of this lab was to understand how Kubernetes provides shared persistent storage using Network File System (NFS).
+
+The previous Local Path Provisioner experiment demonstrated persistent storage on individual worker nodes. This experiment introduced shared network storage hosted on a separate Ubuntu VM.
+
+The lab covered:
+
+- Setting up an NFS server on a separate Ubuntu VM.
+- Configuring Kubernetes worker nodes as NFS clients.
+- Testing file sharing between worker nodes.
+- Creating a static Kubernetes PersistentVolume (PV).
+- Binding a PersistentVolumeClaim (PVC) to the PV.
+- Mounting the same PVC in multiple Pods.
+- Sharing files between Pods scheduled on different worker nodes.
+- Verifying persistence after Pod deletion.
+- Testing the `Retain` reclaim policy.
+- Recovering a released PV and binding it to a new PVC.
+
+### 17.2 NFS Architecture
+
+NFS (Network File System) allows one machine to export a directory over a network so other machines can mount and access it as though it were local storage.
+
+For this experiment, Ubuntu VM `ubuntu-devops-02` acted as the NFS server.
+
+| Component | Hostname | IP address | Role |
+|---|---|---|---|
+| NFS Server | ubuntu-devops-02 | 192.168.8.132 | Hosts shared directory |
+| Kubernetes Worker 1 | k8s-worker-01 | 192.168.8.218 | NFS client |
+| Kubernetes Worker 2 | k8s-worker-02 | 192.168.8.134 | NFS client |
+| Kubernetes Control Plane | k8s-control-01 | 192.168.8.152 | Manages PV/PVC and Pods |
+
+**NFS export directory:**
+
+`/srv/nfs/kubernetes`
+
+**Worker mount point:**
+
+`/mnt/nfs-kubernetes`
+
+Architecture:
+
+```text
+                 Kubernetes Control Plane
+                    192.168.8.152
+                          |
+                  PV / PVC management
+                          |
+             +------------+------------+
+             |                         |
+       Kubernetes Worker 1       Kubernetes Worker 2
+       192.168.8.218             192.168.8.134
+             |                         |
+             +------------+------------+
+                          |
+                     NFS over LAN
+                          |
+                  NFS Server VM
+                   192.168.8.132
+                          |
+                /srv/nfs/kubernetes
+                    Shared Data
+```
+
+The important architectural difference is that the storage is no longer tied to a particular Kubernetes worker's local filesystem.
+
+Both workers can access the same storage hosted on the NFS server.
+
+### 17.3 Installing the NFS Server
+
+The NFS server was installed on `ubuntu-devops-02`.
+
+```bash
+sudo apt update
+sudo apt install -y nfs-kernel-server
+```
+
+Created the shared directory:
+
+```bash
+sudo mkdir -p /srv/nfs/kubernetes
+```
+
+Configured directory ownership and permissions for the lab:
+
+```bash
+sudo chown nobody:nogroup /srv/nfs/kubernetes
+sudo chmod 0777 /srv/nfs/kubernetes
+```
+
+The directory was made accessible for the lab experiments.
+
+**Security note:** These permissive settings are for this isolated learning environment only. Production environments should use appropriate ownership, restrictive permissions, `root_squash`, controlled client access and firewall rules.
+
+### 17.4 Configuring the NFS Export
+
+Edited the exports configuration:
+
+```bash
+sudo nano /etc/exports
+```
+
+Added:
+
+```text
+/srv/nfs/kubernetes 192.168.8.218(rw,sync,no_subtree_check,no_root_squash) 192.168.8.134(rw,sync,no_subtree_check,no_root_squash)
+```
+
+Configuration explanation:
+
+| Option | Purpose |
+|---|---|
+| `rw` | Allows read and write access |
+| `sync` | Writes changes synchronously |
+| `no_subtree_check` | Disables subtree checking |
+| `no_root_squash` | Does not map remote root to an anonymous user |
+
+Applied the export configuration:
+
+```bash
+sudo exportfs -ra
+```
+
+Verified the export:
+
+```bash
+sudo exportfs -v
+```
+
+The export was configured for both Kubernetes workers.
+
+### 17.5 Installing NFS Clients on Kubernetes Workers
+
+Both worker nodes require NFS client utilities.
+
+Installed `nfs-common`:
+
+```bash
+sudo apt update
+sudo apt install -y nfs-common
+```
+
+Created the mount point:
+
+```bash
+sudo mkdir -p /mnt/nfs-kubernetes
+```
+
+Mounted the NFS export:
+
+```bash
+sudo mount -t nfs4 192.168.8.132:/srv/nfs/kubernetes /mnt/nfs-kubernetes
+```
+
+Verified the mounted filesystem:
+
+```bash
+df -hT
+```
+
+Observed on both workers:
+
+```text
+Filesystem                        Type  Size  Used Avail Use% Mounted on
+192.168.8.132:/srv/nfs/kubernetes nfs4   30G  2.6G   28G   9% /mnt/nfs-kubernetes
+```
+
+This confirmed that both workers could mount the same remote filesystem.
+
+### 17.6 Testing NFS Independently of Kubernetes
+
+Before introducing Kubernetes storage resources, NFS was tested at the Linux level.
+
+On Worker 1:
+
+```bash
+sudo touch /mnt/nfs-kubernetes/worker1.txt
+echo "Hello from Worker 1" | sudo tee /mnt/nfs-kubernetes/worker1.txt
+```
+
+On Worker 2:
+
+```bash
+cat /mnt/nfs-kubernetes/worker1.txt
+```
+
+The file created by Worker 1 was accessible from Worker 2.
+
+This established that both worker nodes were accessing the same underlying NFS directory.
+
+The distinction is important:
+
+- NFS server exports the shared directory.
+- NFS clients mount the exported directory.
+- Both clients access the same filesystem rather than maintaining separate copies.
+
+The manual worker mounts were used for this Linux-level test. Kubernetes Pods later accessed the NFS server directly through their PV configuration; the manually created `/mnt/nfs-kubernetes` mount point was not required by the Kubernetes PV.
+
+### 17.7 Creating a Static PersistentVolume
+
+Kubernetes needs a PersistentVolume to represent the available NFS storage.
+
+Created:
+
+`06-kubernetes/manifests/nfs-pv.yaml`
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nfs-shared-pv
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: nfs-static
+  mountOptions:
+    - nfsvers=4.2
+  nfs:
+    server: 192.168.8.132
+    path: /srv/nfs/kubernetes
+```
+
+Important configuration:
+
+| Field | Meaning |
+|---|---|
+| `PersistentVolume` | Represents storage available to the cluster |
+| `5Gi` | Declared capacity |
+| `ReadWriteMany` | Allows multiple nodes to mount the volume read-write |
+| `Retain` | Preserves the underlying storage when the claim is deleted |
+| `nfs-static` | Storage class identifier |
+| `server` | IP address of the NFS server |
+| `path` | Exported directory on the NFS server |
+
+**Important:** The `5Gi` value is declared Kubernetes PV capacity metadata. It does not impose a 5Gi filesystem quota on the underlying NFS export.
+
+This was a static PV. It was created manually rather than dynamically provisioned by an NFS provisioner.
+
+### 17.8 Creating the PersistentVolumeClaim
+
+Created:
+
+`06-kubernetes/manifests/nfs-pvc.yaml`
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nfs-shared-pvc
+  namespace: web-lab
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: nfs-static
+  resources:
+    requests:
+      storage: 5Gi
+```
+
+The PVC requested:
+
+- 5Gi of storage.
+- ReadWriteMany access.
+- Storage class `nfs-static`.
+
+The claim matched the previously created PV.
+
+After applying the manifests, the observed result was:
+
+```text
+NAME            CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM
+nfs-shared-pv   5Gi        RWX            Retain           Bound    web-lab/nfs-shared-pvc
+```
+
+The PVC also showed:
+
+```text
+NAME            STATUS   VOLUME          CAPACITY   ACCESS MODES
+nfs-shared-pvc  Bound    nfs-shared-pv   5Gi        RWX
+```
+
+The PV and PVC were successfully bound.
+
+### 17.9 Mounting the PVC in a Kubernetes Pod
+
+Created:
+
+`06-kubernetes/manifests/nfs-test-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nfs-test-pod
+  namespace: web-lab
+spec:
+  containers:
+    - name: nfs-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      volumeMounts:
+        - name: nfs-storage
+          mountPath: /data
+  volumes:
+    - name: nfs-storage
+      persistentVolumeClaim:
+        claimName: nfs-shared-pvc
+```
+
+The important relationship:
+
+```text
+Pod
+ |
+ +-- volumeMounts
+       |
+       +-- /data
+             |
+             +-- nfs-storage
+                    |
+                    +-- nfs-shared-pvc
+                           |
+                           +-- nfs-shared-pv
+                                  |
+                                  +-- NFS Server
+                                         |
+                                         +-- /srv/nfs/kubernetes
+```
+
+The container sees the NFS-backed storage at `/data`.
+
+Created a test file inside the Pod:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod -- \
+  sh -c 'echo "Hello from Kubernetes NFS Pod" > /data/kubernetes-test.txt'
+```
+
+On the NFS server, verified:
+
+```bash
+sudo cat /srv/nfs/kubernetes/kubernetes-test.txt
+```
+
+Observed:
+
+```text
+Hello from Kubernetes NFS Pod
+```
+
+This confirmed that data written inside the Kubernetes container was stored on the external NFS server.
+
+### 17.10 Multiple Pods Sharing the Same PVC
+
+Created a second Pod using the same PVC:
+
+`06-kubernetes/manifests/nfs-test-pod-2.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nfs-test-pod-2
+  namespace: web-lab
+spec:
+  containers:
+    - name: nfs-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      volumeMounts:
+        - name: nfs-storage
+          mountPath: /data
+  volumes:
+    - name: nfs-storage
+      persistentVolumeClaim:
+        claimName: nfs-shared-pvc
+```
+
+Pod 1 wrote:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod -- \
+  sh -c 'echo "Created by Pod 1" > /data/pod1.txt'
+```
+
+Pod 2 read the file:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod-2 -- \
+  cat /data/pod1.txt
+```
+
+Observed:
+
+```text
+Created by Pod 1
+```
+
+Pod 2 then created its own file:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod-2 -- \
+  sh -c 'echo "Created by Pod 2" > /data/pod2.txt'
+```
+
+Pod 1 read it:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod -- \
+  cat /data/pod2.txt
+```
+
+Observed:
+
+```text
+Created by Pod 2
+```
+
+Both Pods were accessing the same underlying NFS filesystem.
+
+### 17.11 Verifying RWX Across Different Worker Nodes
+
+Sharing a PVC between Pods is useful, but the important test was verifying that Pods on different Kubernetes worker nodes could access the same data.
+
+Created:
+
+`06-kubernetes/manifests/nfs-test-pod-3.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nfs-test-pod-3
+  namespace: web-lab
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: k8s-worker-02
+  containers:
+    - name: nfs-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      volumeMounts:
+        - name: nfs-storage
+          mountPath: /data
+  volumes:
+    - name: nfs-storage
+      persistentVolumeClaim:
+        claimName: nfs-shared-pvc
+```
+
+The `nodeSelector` ensured that this Pod was scheduled on Worker 2.
+
+Pod 3 was verified as Running on `k8s-worker-02`.
+
+It then read files created by the other Pods:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod-3 -- \
+  sh -c 'cat /data/pod1.txt; cat /data/pod2.txt'
+```
+
+Observed:
+
+```text
+Created by Pod 1
+Created by Pod 2
+```
+
+This was the key RWX demonstration.
+
+Three Pods could use the same PVC, including a Pod scheduled on a different worker node.
+
+**Concept learned:** ReadWriteMany means the volume can be mounted read-write by multiple nodes. It is not simply a feature that allows multiple containers inside one Pod to share a directory.
+
+### 17.12 Verifying Persistence After Pod Deletion
+
+The original test Pod was deleted:
+
+```bash
+kubectl delete pod nfs-test-pod -n web-lab
+```
+
+It was recreated using the same manifest and PVC.
+
+After the replacement Pod became Running, the original file was read:
+
+```bash
+kubectl exec -n web-lab nfs-test-pod -- \
+  cat /data/pod1.txt
+```
+
+Observed:
+
+```text
+Created by Pod 1
+```
+
+The data survived Pod deletion and recreation because it was stored on the NFS server, not inside the temporary container filesystem.
+
+This demonstrates the difference between:
+
+- Container filesystem: tied to the container lifecycle.
+- Persistent volume: storage that exists independently of the Pod lifecycle.
+
+### 17.13 Understanding the Retain Reclaim Policy
+
+The next experiment examined what happens when a PVC is deleted.
+
+Before deleting the original PVC, all three NFS test Pods were removed.
+
+The original PVC was then deleted:
+
+```bash
+kubectl delete pvc nfs-shared-pvc -n web-lab
+```
+
+The PV changed from:
+
+```text
+STATUS: Bound
+```
+
+to:
+
+```text
+STATUS: Released
+```
+
+Inspection showed:
+
+```text
+Name:           nfs-shared-pv
+Status:         Released
+Claim:          web-lab/nfs-shared-pvc
+Reclaim Policy: Retain
+Access Modes:   RWX
+StorageClass:   nfs-static
+NFS Server:     192.168.8.132
+Path:           /srv/nfs/kubernetes
+```
+
+The PV retained its old `claimRef`.
+
+This is important because Kubernetes does not automatically make a Released PV available for another claim while the old claim reference remains.
+
+The files were checked on the NFS server and were still present.
+
+The original data had not been deleted.
+
+**What Retain means:**
+
+- The PVC can be deleted.
+- The PV becomes Released.
+- The old claim reference remains.
+- The underlying storage is preserved.
+- An administrator must inspect and manually prepare the PV before reusing it.
+
+### 17.14 Manually Recovering the Released PV
+
+After verifying that the NFS data was intact, the old claim reference was removed.
+
+Executed from the Ansible controller:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl patch pv nfs-shared-pv --type=json -p='[{\"op\":\"remove\",\"path\":\"/spec/claimRef\"}]'"
+```
+
+Verified the PV:
+
+```bash
+kubectl get pv nfs-shared-pv
+```
+
+Observed:
+
+```text
+nfs-shared-pv   5Gi   RWX   Retain   Available   <empty claim>   nfs-static
+```
+
+The PV was now Available for a new claim.
+
+This operation did not erase the NFS directory. It only removed the old Kubernetes claim reference.
+
+**Important:** Never clear a claim reference without first confirming that the old claim is no longer in use and that the underlying data has been safeguarded.
+
+### 17.15 Creating a New PVC for the Recovered PV
+
+Created:
+
+`06-kubernetes/manifests/nfs-recovered-pvc.yaml`
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nfs-recovered-pvc
+  namespace: web-lab
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: nfs-static
+  volumeName: nfs-shared-pv
+  resources:
+    requests:
+      storage: 5Gi
+```
+
+The important addition was:
+
+```yaml
+volumeName: nfs-shared-pv
+```
+
+This explicitly instructed Kubernetes to bind the new claim to the recovered PV.
+
+After applying the manifest, the observed result was:
+
+```text
+nfs-shared-pv       5Gi   RWX   Retain   Bound   web-lab/nfs-recovered-pvc   nfs-static
+```
+
+And:
+
+```text
+nfs-recovered-pvc   Bound  nfs-shared-pv   5Gi   RWX
+```
+
+The original PV was successfully bound to the new PVC.
+
+### 17.16 Verifying Data Recovery with a New Pod
+
+Created:
+
+`06-kubernetes/manifests/nfs-recovery-test-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nfs-recovery-test-pod
+  namespace: web-lab
+spec:
+  containers:
+    - name: nfs-test
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 36000"]
+      volumeMounts:
+        - name: nfs-storage
+          mountPath: /data
+  volumes:
+    - name: nfs-storage
+      persistentVolumeClaim:
+        claimName: nfs-recovered-pvc
+```
+
+The new Pod mounted the recovered PVC.
+
+Verified that it was Running:
+
+```bash
+kubectl get pod nfs-recovery-test-pod -n web-lab -o wide
+```
+
+Then read the original files:
+
+```bash
+kubectl exec -n web-lab nfs-recovery-test-pod -- sh -c \
+  'echo === pod1.txt ===; cat /data/pod1.txt;
+   echo === pod2.txt ===; cat /data/pod2.txt;
+   echo === kubernetes-test.txt ===; cat /data/kubernetes-test.txt'
+```
+
+Observed:
+
+```text
+=== pod1.txt ===
+Created by Pod 1
+
+=== pod2.txt ===
+Created by Pod 2
+
+=== kubernetes-test.txt ===
+Hello from Kubernetes NFS Pod
+```
+
+**Recovery experiment successful.**
+
+A new Pod using a newly created PVC could read files written before the original PVC was deleted.
+
+This confirmed that the NFS data had survived the original claim deletion and PV recovery process.
+
+### 17.17 Final Kubernetes Storage State
+
+Final verification command:
+
+```bash
+kubectl get pv,pvc,pods -n web-lab
+```
+
+Observed PV state:
+
+```text
+NAME                                                        CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS   CLAIM
+persistentvolume/nfs-shared-pv                              5Gi        RWX            Retain           Bound    web-lab/nfs-recovered-pvc
+persistentvolume/pvc-4ee2ecc9-d116-4cb2-81fb-c6dece27d98a   1Gi        RWO            Delete           Bound    storage-lab/app-data
+persistentvolume/pvc-e9acbbf7-51c3-44a2-9bdf-66dc0b914fc9   1Gi        RWO            Delete           Bound    storage-lab/app-data-2
+```
+
+Recovered PVC:
+
+```text
+NAME                                      STATUS   VOLUME          CAPACITY   ACCESS MODES   STORAGECLASS
+persistentvolumeclaim/nfs-recovered-pvc   Bound    nfs-shared-pv   5Gi        RWX            nfs-static
+```
+
+Recovery Pod:
+
+```text
+pod/nfs-recovery-test-pod   1/1   Running   0
+```
+
+The recovery Pod and PVC were intentionally left in place after the experiment.
+
+### 17.18 Local Path vs NFS Storage
+
+| Feature | Local Path Provisioner | NFS |
+|---|---|---|
+| Storage location | Worker node filesystem | Separate NFS server |
+| Provisioning | Dynamic | Static in this lab |
+| Shared across nodes | No, not as shared storage | Yes |
+| Access mode demonstrated | RWO | RWX |
+| Pod rescheduling | Subject to PV node affinity | Can mount from another worker |
+| External dependency | Worker storage | NFS server and network |
+| Failure consideration | Worker/local disk | NFS server/network |
+
+The Local Path experiment showed how Kubernetes can dynamically create storage directories on a worker node.
+
+The NFS experiment showed how storage can be separated from the worker nodes and shared across the cluster.
+
+### 17.19 Important Engineering Lessons
+
+1. **Persistent storage is independent of Pod lifecycle.** Deleting a Pod does not necessarily delete its persistent data.
+
+2. **A PVC is a request for storage, not the storage itself.** The PV represents the actual storage resource Kubernetes makes available.
+
+3. **Access modes matter.** RWO and RWX describe how storage can be mounted, not how many Pods may exist.
+
+4. **NFS supports shared storage across nodes.** Multiple Pods on different workers can access the same exported filesystem.
+
+5. **Reclaim policies determine what happens to a PV after its PVC is released.** Retain preserves the underlying storage for administrator-managed recovery.
+
+6. **A Released PV is not automatically Available.** Its old claim reference must be handled before reuse.
+
+7. **Static NFS provisioning requires manual PV management.** The `nfs-static` class in this lab is a matching identifier, not a dynamic NFS provisioner.
+
+8. **Shared storage is not automatically highly available.** This lab uses one NFS server, so that server remains a single point of failure.
+
+9. **Declared PV capacity is not necessarily an actual filesystem quota.** The underlying NFS filesystem still has its own capacity.
+
+10. **Storage security matters.** The permissive export and `no_root_squash` settings used here must not be copied into production without redesign.
+
+### 17.20 Conclusion
+
+This experiment completed the next stage of the bare-metal Kubernetes storage journey.
+
+The homelab now demonstrates:
+
+- Kubernetes local persistent storage using Local Path Provisioner.
+- Static NFS PersistentVolumes and PersistentVolumeClaims.
+- ReadWriteMany shared storage.
+- Multiple Pods accessing the same PVC.
+- Cross-worker shared file access.
+- Data persistence after Pod deletion.
+- Retain reclaim policy.
+- Manual PV recovery and rebinding to a new PVC.
+
+The practical experience provides a foundation for understanding how shared persistent storage works in managed Kubernetes environments such as Google Kubernetes Engine (GKE), where applications may need storage that is accessible independently of the worker node running a Pod.
