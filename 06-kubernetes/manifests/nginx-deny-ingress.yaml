@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-deny-ingress
+  namespace: web-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Allow the selected client in web-lab
+        - podSelector:
+            matchLabels:
+              run: netpol-client
+
+        # Allow the selected client in frontend
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: frontend
+          podSelector:
+            matchLabels:
+              run: frontend-client
+
+      ports:
+        - protocol: TCP
+          port: 80

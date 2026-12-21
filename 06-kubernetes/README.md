@@ -2692,3 +2692,550 @@ The existing nginx-web Deployment and nginx-service remained healthy and untouch
 Important: RWX describes the volume's access capability. It does not mean every application can safely write to the same files concurrently without application-level coordination.
 
 The NFS server used in this lab is a single point of failure. It is not a highly available storage architecture.
+
+
+
+---
+
+# 19. Kubernetes NetworkPolicies — Controlling Pod-to-Pod Communication
+
+## 19.1 Learning objectives
+
+The objective of this lab was to understand how Kubernetes NetworkPolicies control communication between Pods.
+
+We explored:
+
+- How NetworkPolicies select destination Pods.
+- How ingress rules control incoming connections.
+- How to deny all ingress traffic to selected Pods.
+- How to selectively allow traffic from specific Pods in the same namespace.
+- How to allow traffic from specific Pods in another namespace.
+- How `podSelector` and `namespaceSelector` work together.
+- How multiple NetworkPolicy rules combine.
+
+The Kubernetes cluster uses Calico v3.33.1 as its networking plugin, which enforces the NetworkPolicies.
+
+## 19.2 Understanding NetworkPolicies
+
+By default, Kubernetes allows Pod-to-Pod communication across the cluster, subject to the networking implementation and any existing policies.
+
+A NetworkPolicy allows us to define which traffic is permitted to reach selected Pods.
+
+Important concepts:
+
+| Concept | Meaning |
+|---|---|
+| `podSelector` | Selects the destination Pods protected by the policy. |
+| `ingress` | Controls incoming traffic to selected Pods. |
+| `egress` | Controls outgoing traffic from selected Pods. |
+| `namespaceSelector` | Selects namespaces based on their labels. |
+| `policyTypes` | Specifies whether the policy controls Ingress, Egress or both. |
+| `ports` | Restricts permitted traffic to specified ports and protocols. |
+
+A NetworkPolicy is namespace-scoped. The policy applies to Pods in the namespace where the NetworkPolicy is created.
+
+A Pod selected by an ingress policy becomes ingress-isolated. Only traffic allowed by the applicable ingress rules can reach it.
+
+Multiple policies selecting the same Pod have additive allow rules: traffic permitted by any applicable policy is allowed.
+
+## 19.3 Inspect the existing workloads
+
+Before creating a policy, we inspected the Pods and Services.
+
+```bash
+kubectl get pods -n web-lab --show-labels
+kubectl get pods -n default --show-labels
+kubectl get networkpolicies -A
+kubectl get services -n web-lab
+```
+
+The application we used for the experiment was:
+
+- Namespace: `web-lab`
+- Deployment: `nginx-web`
+- Pod label: `app=nginx-web`
+- Service: `nginx-service`
+- Service IP: `10.99.62.120`
+- Service port: TCP/80
+
+Initially, no NetworkPolicies existed.
+
+## 19.4 Create a test client in web-lab
+
+We created a temporary client Pod to test connectivity.
+
+```bash
+kubectl run netpol-client \
+  -n web-lab \
+  --image=curlimages/curl:latest \
+  --restart=Never \
+  --command -- sleep 3600
+```
+
+Verify:
+
+```bash
+kubectl get pod netpol-client -n web-lab --show-labels
+```
+
+The Pod had the label:
+
+```text
+run=netpol-client
+```
+
+Before applying any NetworkPolicy, we tested connectivity:
+
+```bash
+kubectl exec -n web-lab netpol-client -- \
+  curl -v --max-time 5 http://nginx-service
+```
+
+The connection worked.
+
+This established our baseline: the client could reach the NGINX Service before ingress restrictions were introduced.
+
+## 19.5 Stage 1 — Deny all ingress traffic
+
+The first policy selected the `nginx-web` Pods and denied all incoming connections.
+
+Manifest: `manifests/nginx-deny-ingress.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-deny-ingress
+  namespace: web-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx-web
+  policyTypes:
+    - Ingress
+  ingress: []
+```
+
+Important:
+
+- `podSelector` selects the destination Pods labelled `app=nginx-web`.
+- `policyTypes: Ingress` tells Kubernetes to isolate those Pods for incoming traffic.
+- `ingress: []` defines no permitted ingress rules.
+
+We copied the manifest to the control plane and validated it:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=nginx-deny-ingress.yaml dest=/tmp/nginx-deny-ingress.yaml"
+
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/nginx-deny-ingress.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/nginx-deny-ingress.yaml"
+```
+
+Test connectivity again:
+
+```bash
+kubectl exec -n web-lab netpol-client -- \
+  curl -v --max-time 5 http://nginx-service
+```
+
+**Verified result:** The connection timed out.
+
+The client could no longer reach the selected NGINX Pods.
+
+The NetworkPolicy did not stop the Pods or the Service. It restricted incoming network traffic to the selected Pods.
+
+Other Pods not selected by this policy, such as the `nginx-nfs` Pods, were not affected by this particular policy.
+
+## 19.6 Stage 2 — Allow a specific Pod in the same namespace
+
+Next, we modified the policy to allow only `netpol-client` to access `nginx-web` on TCP port 80.
+
+Updated manifest:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-deny-ingress
+  namespace: web-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              run: netpol-client
+      ports:
+        - protocol: TCP
+          port: 80
+```
+
+The important part is:
+
+```yaml
+from:
+  - podSelector:
+      matchLabels:
+        run: netpol-client
+```
+
+Because the policy has no `namespaceSelector`, this source Pod selector is restricted to the same namespace as the NetworkPolicy: `web-lab`.
+
+We copied, validated and applied the updated manifest using Ansible.
+
+Verification:
+
+```bash
+kubectl describe networkpolicy nginx-deny-ingress -n web-lab
+```
+
+The policy showed:
+
+```text
+PodSelector:     app=nginx-web
+Allowing ingress traffic:
+  To Port: 80/TCP
+  From:
+    PodSelector: run=netpol-client
+Policy Types: Ingress
+```
+
+We tested connectivity again:
+
+```bash
+kubectl exec -n web-lab netpol-client -- \
+  curl -v --max-time 5 http://nginx-service
+```
+
+**Verified result:** The connection succeeded.
+
+The client received the custom NGINX response:
+
+```text
+Hello from Kubernetes!
+Served by: nginx-web-...
+```
+
+This demonstrated that NetworkPolicies can distinguish between Pods in the same namespace using labels.
+
+Other Pods in `web-lab` that did not have the matching label were not permitted by this policy.
+
+## 19.7 Stage 3 — Test cross-namespace communication
+
+We then created a second namespace:
+
+```bash
+kubectl create namespace frontend
+```
+
+Verify:
+
+```bash
+kubectl get namespaces
+```
+
+Next, we created a client Pod in that namespace:
+
+```bash
+kubectl run frontend-client \
+  -n frontend \
+  --image=curlimages/curl:latest \
+  --restart=Never \
+  --command -- sleep 3600
+```
+
+Verify:
+
+```bash
+kubectl get pods -n frontend --show-labels
+```
+
+The Pod had the label:
+
+```text
+run=frontend-client
+```
+
+We tested access to the NGINX Service using its fully qualified Kubernetes DNS name:
+
+```bash
+kubectl exec -n frontend frontend-client -- \
+  curl -v --max-time 5 \
+  http://nginx-service.web-lab.svc.cluster.local
+```
+
+**Verified result:** DNS resolution succeeded, but the TCP connection timed out.
+
+The output showed:
+
+```text
+Host nginx-service.web-lab.svc.cluster.local:80 was resolved.
+IPv4: 10.99.62.120
+Trying 10.99.62.120:80...
+Connection timed out
+```
+
+This was important because it demonstrated two separate things:
+
+1. Kubernetes DNS was working. The frontend Pod could resolve the Service name.
+2. The NetworkPolicy was blocking the connection to the destination Pod.
+
+The original `podSelector` allowed only a matching Pod in `web-lab`. It did not automatically allow matching Pods from other namespaces.
+
+## 19.8 Stage 4 — Allow a specific Pod from another namespace
+
+We now extended the existing policy to permit both:
+
+- `netpol-client` in `web-lab`.
+- `frontend-client` in `frontend`.
+
+Final manifest: `manifests/nginx-deny-ingress.yaml`
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nginx-deny-ingress
+  namespace: web-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: nginx-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Allow the selected client in web-lab
+        - podSelector:
+            matchLabels:
+              run: netpol-client
+
+        # Allow the selected client in frontend
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: frontend
+          podSelector:
+            matchLabels:
+              run: frontend-client
+
+      ports:
+        - protocol: TCP
+          port: 80
+```
+
+The namespace label:
+
+```yaml
+kubernetes.io/metadata.name: frontend
+```
+
+is automatically assigned by Kubernetes and identifies the namespace by name.
+
+### Understanding the two selectors
+
+The following selectors are in the same `from` list entry:
+
+```yaml
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: frontend
+  podSelector:
+    matchLabels:
+      run: frontend-client
+```
+
+They are combined using AND logic.
+
+This means the source Pod must:
+
+1. Belong to the `frontend` namespace.
+2. Have the label `run=frontend-client`.
+
+Both conditions must be true.
+
+The two separate entries in the `from` list are combined using OR logic:
+
+- Allow `netpol-client` in `web-lab`.
+- OR allow `frontend-client` in `frontend`.
+
+**Important:** If `namespaceSelector` and `podSelector` were placed in separate `from` entries, they would be OR conditions. That could unintentionally permit every Pod in the selected namespace.
+
+### Validate and apply
+
+From the Ansible controller, in the manifests directory:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=nginx-deny-ingress.yaml dest=/tmp/nginx-deny-ingress.yaml"
+```
+
+Server-side dry run:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/nginx-deny-ingress.yaml"
+```
+
+Verified result:
+
+```text
+networkpolicy.networking.k8s.io/nginx-deny-ingress configured (server dry run)
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/nginx-deny-ingress.yaml"
+```
+
+Inspect:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl describe networkpolicy nginx-deny-ingress -n web-lab"
+```
+
+The policy was configured with both permitted source selectors.
+
+## 19.9 Verify permitted cross-namespace access
+
+We tested again from `frontend-client`:
+
+```bash
+kubectl exec -n frontend frontend-client -- \
+  curl -v --max-time 5 \
+  http://nginx-service.web-lab.svc.cluster.local
+```
+
+**Verified result:** The connection succeeded.
+
+Actual response:
+
+```text
+Hello from Kubernetes!
+Served by: nginx-web-84d9c97765-5ftv8
+
+Host nginx-service.web-lab.svc.cluster.local:80 was resolved.
+IPv4: 10.99.62.120
+Established connection to nginx-service.web-lab.svc.cluster.local
+(10.99.62.120 port 80)
+```
+
+This confirmed that a Pod in `frontend` could reach the NGINX Service in `web-lab` after being explicitly allowed by the NetworkPolicy.
+
+## 19.10 Verify that other Pods in the allowed namespace remain blocked
+
+We wanted to prove that allowing one Pod from `frontend` did not automatically allow every Pod in that namespace.
+
+We created another client:
+
+```bash
+kubectl run other-client \
+  -n frontend \
+  --image=curlimages/curl:latest \
+  --restart=Never \
+  --command -- sleep 3600
+```
+
+Its label was:
+
+```text
+run=other-client
+```
+
+We tested connectivity:
+
+```bash
+kubectl exec -n frontend other-client -- \
+  curl -v --max-time 5 \
+  http://nginx-service.web-lab.svc.cluster.local
+```
+
+**Verified result:** The connection did not succeed.
+
+The Pod belonged to the allowed namespace, but its label did not match the policy's required `run=frontend-client`.
+
+This proved that the combination of `namespaceSelector` and `podSelector` provides more precise access control than a namespace selector alone.
+
+## 19.11 Final verification summary
+
+| Source Pod | Namespace | Source label | Result |
+|---|---|---|---|
+| `netpol-client` | `web-lab` | `run=netpol-client` | Allowed |
+| `frontend-client` | `frontend` | `run=frontend-client` | Allowed |
+| `other-client` | `frontend` | `run=other-client` | Denied |
+
+Destination:
+
+- Namespace: `web-lab`
+- Application: `nginx-web`
+- Destination port: TCP/80
+- Service: `nginx-service`
+
+## 19.12 Important Kubernetes concepts learned
+
+### NetworkPolicies select destination Pods
+
+The top-level `podSelector` identifies which Pods the policy protects.
+
+It does not identify the source clients.
+
+### Ingress and egress are different
+
+- Ingress controls incoming traffic to selected Pods.
+- Egress controls outgoing traffic from selected Pods.
+
+This lab focused on ingress.
+
+### A policy is namespace-scoped
+
+A NetworkPolicy created in `web-lab` controls selected Pods in `web-lab`.
+
+A source Pod in another namespace needs to be explicitly included using a namespace selector when required.
+
+### Selectors use labels
+
+Kubernetes labels let us group and select resources without depending on Pod names or IP addresses.
+
+### Selector logic matters
+
+- Separate `from` entries represent OR alternatives.
+- `namespaceSelector` and `podSelector` in the same entry represent AND conditions.
+
+### DNS resolution and network access are separate
+
+A Pod can successfully resolve a Kubernetes Service name and still be blocked from connecting to the destination.
+
+Successful DNS resolution does not prove that the application port is reachable.
+
+### NetworkPolicies do not stop Pods
+
+They control network communication. They do not stop, delete or restart the Pods they select.
+
+## Key lesson
+
+NetworkPolicies give us fine-grained control over communication between workloads.
+
+Namespaces provide logical separation, labels identify workloads, and NetworkPolicies determine which selected workloads can communicate.
+
+This lab demonstrated how to move from unrestricted Pod communication to controlled access within a namespace and then across namespace boundaries, using Calico to enforce the policies.
