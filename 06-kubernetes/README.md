@@ -3239,3 +3239,935 @@ NetworkPolicies give us fine-grained control over communication between workload
 Namespaces provide logical separation, labels identify workloads, and NetworkPolicies determine which selected workloads can communicate.
 
 This lab demonstrated how to move from unrestricted Pod communication to controlled access within a namespace and then across namespace boundaries, using Calico to enforce the policies.
+
+
+
+
+
+
+# 20. Kubernetes Secrets and RBAC — Managing Sensitive Application Configuration
+
+## 20.1 Learning objectives
+
+The objective of this lesson was to understand how Kubernetes manages sensitive application configuration and controls access to Secrets.
+
+We explored:
+
+- What Kubernetes Secrets are and why applications use them.
+- Creating and inspecting Secrets.
+- Understanding Base64 encoding.
+- Injecting Secret values into container environment variables.
+- Mounting Secrets as files inside containers.
+- Understanding the difference between environment variables and mounted Secret volumes.
+- Understanding ServiceAccounts and workload identities.
+- Creating namespace-scoped Roles and RoleBindings.
+- Authenticating workloads to the Kubernetes API.
+- Controlling Secret access using RBAC.
+- Applying the principle of least privilege.
+
+All experiments were performed in the `web-lab` namespace.
+
+## 20.2 Inspect existing ConfigMaps and Secrets
+
+Before creating anything, inspect the existing configuration resources.
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get configmaps,secrets -n web-lab"
+```
+
+Initially, the namespace contained ConfigMaps but no application Secrets.
+
+Verified Secret inspection:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get secrets -n web-lab"
+```
+
+Result:
+
+```text
+No resources found in web-lab namespace.
+```
+
+This established the starting point for the Secret experiments.
+
+## 20.3 Create a Kubernetes Secret
+
+We created an application database credential Secret named `app-db-credentials`.
+
+The Secret contained two keys:
+
+- `username`
+- `password`
+
+We used the imperative `kubectl create secret generic` command.
+
+```bash
+kubectl create secret generic app-db-credentials \
+  --from-literal=username=appuser \
+  --from-literal=password='<LAB_PASSWORD>' \
+  -n web-lab
+```
+
+The password above is a placeholder. The original lab password should not be committed to Git.
+
+Verify:
+
+```bash
+kubectl get secrets -n web-lab
+```
+
+Inspect the Secret:
+
+```bash
+kubectl describe secret app-db-credentials -n web-lab
+```
+
+Verified details:
+
+```text
+Name:         app-db-credentials
+Namespace:    web-lab
+Type:         Opaque
+Data
+====
+password:  11 bytes
+username:  7 bytes
+```
+
+The Secret was created successfully.
+
+### Understanding Secret types
+
+Kubernetes supports different Secret types.
+
+`Opaque` is the default type for arbitrary user-defined key/value data.
+
+Other Secret types include:
+
+- `kubernetes.io/tls` — TLS certificates and private keys.
+- `kubernetes.io/dockerconfigjson` — Docker registry credentials.
+- `kubernetes.io/service-account-token` — ServiceAccount token Secrets (legacy mechanism).
+
+## 20.4 Inspect Secret data and understand Base64 encoding
+
+Inspect the Secret in YAML format:
+
+```bash
+kubectl get secret app-db-credentials -n web-lab -o yaml
+```
+
+The data appeared encoded:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-db-credentials
+  namespace: web-lab
+type: Opaque
+data:
+  username: <BASE64_ENCODED_USERNAME>
+  password: <BASE64_ENCODED_PASSWORD>
+```
+
+Kubernetes represents Secret data using Base64 encoding.
+
+For example:
+
+```bash
+echo -n 'appuser' | base64
+```
+
+Result:
+
+```text
+YXBwdXNlcg==
+```
+
+Decode:
+
+```bash
+echo 'YXBwdXNlcg==' | base64 --decode
+```
+
+Result:
+
+```text
+appuser
+```
+
+**Important security lesson:**
+
+Base64 is encoding, not encryption.
+
+Anyone who can retrieve a Secret can decode its contents.
+
+Kubernetes Secrets should be protected through RBAC, appropriate cluster security controls and encryption at rest.
+
+## 20.5 Consume Secrets through environment variables
+
+The next experiment demonstrated how a container can consume Secret values through environment variables.
+
+Create:
+
+`manifests/secret-test-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secret-test-pod
+  namespace: web-lab
+spec:
+  containers:
+    - name: secret-test-container
+      image: nginx:1.27
+      env:
+        - name: DB_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: app-db-credentials
+              key: username
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: app-db-credentials
+              key: password
+```
+
+Copy the manifest:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=secret-test-pod.yaml dest=/tmp/secret-test-pod.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/secret-test-pod.yaml"
+```
+
+Verified dry-run result:
+
+```text
+pod/secret-test-pod created (server dry run)
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/secret-test-pod.yaml"
+```
+
+Verify:
+
+```bash
+kubectl get pod secret-test-pod -n web-lab
+```
+
+Inspect the environment variables inside the container:
+
+```bash
+kubectl exec secret-test-pod -n web-lab -- \
+  sh -c 'echo DB_USERNAME=$DB_USERNAME; if [ -n "$DB_PASSWORD" ]; then echo "DB_PASSWORD is set"; else echo "DB_PASSWORD is missing"; fi'
+```
+
+Verified result:
+
+```text
+DB_USERNAME=appuser
+DB_PASSWORD is set
+```
+
+We confirmed that Kubernetes injected the Secret values into the container environment.
+
+### Important behaviour
+
+Environment variables are populated when the container starts.
+
+If the underlying Secret is updated, existing container environment variables do not automatically refresh.
+
+The Pod must be recreated for the container to receive the updated environment variable values.
+
+## 20.6 Consume Secrets through mounted volumes
+
+Our next experiment demonstrated another way to provide Secret data to containers.
+
+Instead of environment variables, Kubernetes can expose Secret keys as files inside a container.
+
+Create:
+
+`manifests/secret-volume-test-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secret-volume-test-pod
+  namespace: web-lab
+spec:
+  containers:
+    - name: secret-volume-test-container
+      image: nginx:1.27
+      volumeMounts:
+        - name: db-credentials
+          mountPath: /etc/db-credentials
+          readOnly: true
+  volumes:
+    - name: db-credentials
+      secret:
+        secretName: app-db-credentials
+```
+
+Copy:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=secret-volume-test-pod.yaml dest=/tmp/secret-volume-test-pod.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/secret-volume-test-pod.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/secret-volume-test-pod.yaml"
+```
+
+Verify:
+
+```bash
+kubectl get pod secret-volume-test-pod -n web-lab
+```
+
+Inspect the mounted directory:
+
+```bash
+kubectl exec secret-volume-test-pod -n web-lab -- \
+  ls -la /etc/db-credentials/
+```
+
+Verified output showed:
+
+```text
+..2026_12_22_03_38_59.4085419409
+..data -> ..2026_12_22_03_38_59.4085419409
+password -> ..data/password
+username -> ..data/username
+```
+
+### Understanding the mounted Secret structure
+
+Kubernetes uses an internal directory structure with symbolic links.
+
+The `..data` symlink points to the currently active data directory.
+
+The individual Secret files point through `..data`.
+
+This arrangement allows Kubernetes to update the projected files when the Secret changes.
+
+### Environment variables versus mounted volumes
+
+| Behaviour | Environment variables | Secret volumes |
+|---|---|---|
+| Delivery mechanism | Container environment | Files |
+| Initial availability | Container startup | Volume projection |
+| Secret updates | Requires container restart | Eventually refreshed by kubelet |
+| Application access | Environment variable | File read |
+| Typical use | Application configuration | File-based credentials and certificates |
+
+A Secret volume is read-only by default.
+
+The application must also be designed to reload files if it needs to react to updated credentials.
+
+## 20.7 Understanding Kubernetes ServiceAccounts
+
+We moved from Secret consumption to controlling which workloads can retrieve Secrets through the Kubernetes API.
+
+First, inspect ServiceAccounts:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get serviceaccounts -n web-lab"
+```
+
+Initially, the namespace had the default ServiceAccount.
+
+We tested whether the default ServiceAccount could retrieve or list Secrets.
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m shell -a \
+  "kubectl auth can-i get secrets --as=system:serviceaccount:web-lab:default -n web-lab; true"
+```
+
+Result:
+
+```text
+no
+```
+
+A ServiceAccount provides an identity to a workload.
+
+It does not automatically grant permission to access Kubernetes resources.
+
+Two Pods in the same namespace can have different API permissions because they can use different ServiceAccounts.
+
+## 20.8 Create a dedicated ServiceAccount
+
+Create:
+
+`manifests/serviceaccount-secret-reader.yaml`
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: secret-reader
+  namespace: web-lab
+```
+
+Copy:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=serviceaccount-secret-reader.yaml dest=/tmp/serviceaccount-secret-reader.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/serviceaccount-secret-reader.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/serviceaccount-secret-reader.yaml"
+```
+
+Verify:
+
+```bash
+kubectl get serviceaccounts -n web-lab
+```
+
+The namespace now contained the `default` and `secret-reader` ServiceAccounts.
+
+Creating the ServiceAccount alone does not grant additional permissions.
+
+## 20.9 Create a Role defining Secret permissions
+
+A Role defines what an identity is allowed to do within a namespace.
+
+Create:
+
+`manifests/role-secret-reader.yaml`
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: secret-reader
+  namespace: web-lab
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+```
+
+Understanding the configuration:
+
+- `apiGroups: [""]` — Secrets belong to the core Kubernetes API group.
+- `resources: ["secrets"]` — The protected resource type.
+- `verbs: ["get"]` — Allows retrieval of individual Secret objects.
+
+We deliberately did not grant `list` or `watch`.
+
+Copy:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=role-secret-reader.yaml dest=/tmp/role-secret-reader.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/role-secret-reader.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/role-secret-reader.yaml"
+```
+
+The Role defines permissions but does not assign them to a ServiceAccount.
+
+## 20.10 Create a RoleBinding
+
+A RoleBinding connects an identity to a Role.
+
+Create:
+
+`manifests/rolebinding-secret-reader.yaml`
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: secret-reader-binding
+  namespace: web-lab
+subjects:
+  - kind: ServiceAccount
+    name: secret-reader
+    namespace: web-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: secret-reader
+```
+
+Understanding the relationship:
+
+- `subjects` identifies who receives the permission.
+- `roleRef` identifies which Role provides the permission.
+- The RoleBinding connects the two.
+
+Copy:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=rolebinding-secret-reader.yaml dest=/tmp/rolebinding-secret-reader.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/rolebinding-secret-reader.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/rolebinding-secret-reader.yaml"
+```
+
+The ServiceAccount now receives the permissions defined by the Role.
+
+## 20.11 Verify RBAC permissions
+
+Test whether `secret-reader` can retrieve Secrets:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m shell -a \
+  "kubectl auth can-i get secrets --as=system:serviceaccount:web-lab:secret-reader -n web-lab; true"
+```
+
+Verified result:
+
+```text
+yes
+```
+
+This confirmed that the RoleBinding successfully connected the ServiceAccount to the Role.
+
+The permission is specific to `secret-reader`.
+
+It does not automatically extend to every Pod in `web-lab`.
+
+## 20.12 Create a Pod using the dedicated ServiceAccount
+
+We now needed to demonstrate that a real workload could use the identity and its permissions.
+
+Create:
+
+`manifests/secret-reader-pod.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secret-reader-pod
+  namespace: web-lab
+spec:
+  serviceAccountName: secret-reader
+  containers:
+    - name: secret-reader-container
+      image: curlimages/curl:latest
+      command: ["sleep", "3600"]
+```
+
+The important configuration is:
+
+```yaml
+serviceAccountName: secret-reader
+```
+
+This assigns the dedicated ServiceAccount to the Pod.
+
+Copy:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy -a \
+  "src=secret-reader-pod.yaml dest=/tmp/secret-reader-pod.yaml"
+```
+
+Validate:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply --dry-run=server -f /tmp/secret-reader-pod.yaml"
+```
+
+Apply:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl apply -f /tmp/secret-reader-pod.yaml"
+```
+
+Verify:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pod secret-reader-pod -n web-lab"
+```
+
+The Pod reached:
+
+```text
+STATUS: Running
+```
+
+Verify its assigned ServiceAccount:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl get pod secret-reader-pod -n web-lab -o jsonpath='{.spec.serviceAccountName}'"
+```
+
+Expected identity:
+
+```text
+secret-reader
+```
+
+## 20.13 Inspect automatically mounted ServiceAccount credentials
+
+Kubernetes automatically projected the ServiceAccount credentials into the container.
+
+Inspect the directory:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec secret-reader-pod -n web-lab -- ls -l /var/run/secrets/kubernetes.io/serviceaccount/"
+```
+
+The directory contains:
+
+```text
+ca.crt
+namespace
+token
+```
+
+Their purposes:
+
+| File | Purpose |
+|---|---|
+| `token` | Authenticates the Pod to the Kubernetes API |
+| `ca.crt` | Verifies the API server's TLS certificate |
+| `namespace` | Identifies the Pod's namespace |
+
+The token is a credential and should never be printed or committed to Git.
+
+By default, Kubernetes uses a projected, short-lived ServiceAccount token that is automatically rotated.
+
+### Understanding what happened
+
+When we assigned the ServiceAccount to the Pod:
+
+1. Kubernetes associated the Pod with `secret-reader`.
+2. Kubernetes projected the ServiceAccount credentials into the container.
+3. The container could use the token to authenticate to the Kubernetes API.
+4. The API server could identify the requesting workload.
+
+The token establishes identity. RBAC determines what that identity is allowed to do.
+
+## 20.14 Retrieve a Secret directly from inside the Pod
+
+This was the most important practical RBAC experiment.
+
+Instead of using the administrator's kubeconfig, we used the Pod's own ServiceAccount token to communicate directly with the Kubernetes API.
+
+Run:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec secret-reader-pod -n web-lab -- sh -c 'TOKEN=\$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt; NS=\$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace); curl --cacert \$CACERT -H \"Authorization: Bearer \$TOKEN\" https://kubernetes.default.svc/api/v1/namespaces/\$NS/secrets/app-db-credentials'"
+```
+
+The request succeeded.
+
+The container:
+
+1. Read its own ServiceAccount token.
+2. Read its namespace.
+3. Connected to `kubernetes.default.svc`.
+4. Used HTTPS with the mounted CA certificate.
+5. Presented its token as a Bearer credential.
+6. Received the Secret object from the API server.
+
+The API server authenticated the request as:
+
+```text
+system:serviceaccount:web-lab:secret-reader
+```
+
+The API server then checked RBAC and allowed the `get` operation.
+
+The response included the Secret metadata and Base64-encoded data.
+
+**Important:** This demonstrated that a workload can retrieve a Kubernetes Secret directly through the API when its ServiceAccount has the required RBAC permission.
+
+It did not use administrator credentials.
+
+## 20.15 Test the difference between get and list
+
+Our Role only grants:
+
+```yaml
+verbs: ["get"]
+```
+
+We deliberately omitted `list`.
+
+We tested whether the same Pod could enumerate all Secrets in the namespace.
+
+Command:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec secret-reader-pod -n web-lab -- sh -c 'TOKEN=\$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt; curl -s -o /tmp/response -w \"HTTP_STATUS=%{http_code}\\n\" --cacert \$CACERT -H \"Authorization: Bearer \$TOKEN\" https://kubernetes.default.svc/api/v1/namespaces/web-lab/secrets; cat /tmp/response'"
+```
+
+Actual result:
+
+```text
+HTTP_STATUS=403
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "secrets is forbidden: User \"system:serviceaccount:web-lab:secret-reader\" cannot list resource \"secrets\" in API group \"\" in the namespace \"web-lab\"",
+  "reason": "Forbidden",
+  "details": {
+    "kind": "secrets"
+  },
+  "code": 403
+}
+```
+
+This was exactly the expected result.
+
+The API server recognised the identity but refused the operation because the Role did not grant `list`.
+
+### Verified permissions
+
+| Operation | Result |
+|---|---|
+| GET individual Secret | Allowed |
+| LIST Secrets | Denied — HTTP 403 |
+| Access through default ServiceAccount | Denied |
+
+This demonstrated that Kubernetes checks each API operation against the permissions assigned to the requesting identity.
+
+## 20.16 Understanding resource-level RBAC restrictions
+
+Our current Role allows `secret-reader` to retrieve any individual Secret in `web-lab`, provided its name is known.
+
+We discussed how `resourceNames` can narrow this permission.
+
+Example:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: secret-reader
+  namespace: web-lab
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["app-db-credentials"]
+    verbs: ["get"]
+```
+
+The difference:
+
+**Without `resourceNames`:**
+
+```yaml
+resources: ["secrets"]
+verbs: ["get"]
+```
+
+The identity can retrieve any individual Secret in the namespace.
+
+**With `resourceNames`:**
+
+```yaml
+resources: ["secrets"]
+resourceNames: ["app-db-credentials"]
+verbs: ["get"]
+```
+
+The identity can retrieve only the named Secret.
+
+This is an additional layer of least-privilege access control.
+
+**Status:** This restriction was discussed but has not yet been implemented or verified in the lab.
+
+## 20.17 Important security lessons
+
+### 1. Identity is different from permission
+
+A ServiceAccount identifies a workload.
+
+A Role defines permissions.
+
+A RoleBinding connects the identity to those permissions.
+
+### 2. Namespace membership does not automatically grant API access
+
+Two Pods can exist in the same namespace but have different permissions because they use different ServiceAccounts.
+
+### 3. Authentication is different from authorization
+
+Authentication answers:
+
+Who are you?
+
+Authorization answers:
+
+What are you allowed to do?
+
+The ServiceAccount token establishes identity. RBAC determines the permitted operations.
+
+### 4. GET is different from LIST
+
+Permission to retrieve an individual Secret does not automatically permit enumerating all Secrets.
+
+### 5. Secret consumption is different from Secret API access
+
+A Pod can consume a Secret through an environment variable or mounted volume without having permission to retrieve Secrets through the Kubernetes API.
+
+### 6. Base64 is not encryption
+
+Secret values returned by the Kubernetes API are Base64 encoded. They can be decoded easily.
+
+### 7. Workload identity is important
+
+Applications that need Kubernetes API access should use dedicated ServiceAccounts with only the permissions they require.
+
+### 8. Resource-level restrictions improve security
+
+Using `resourceNames` can further narrow access to individual Kubernetes resources.
+
+## 20.18 Connection to cloud IAM concepts
+
+The RBAC concepts explored in this lesson are closely related to cloud IAM.
+
+| Security concept | Kubernetes | AWS |
+|---|---|---|
+| Workload identity | ServiceAccount | IAM Role |
+| Permission definition | Role | IAM Policy |
+| Permission assignment | RoleBinding | IAM policy attachment and trust configuration |
+| Resource restriction | `resourceNames` | Resource ARN |
+| Allowed operations | Verbs | IAM Actions |
+| Scope | Namespace | Account and resource policy scope |
+
+For example, AWS Secrets Manager uses actions such as:
+
+```text
+secretsmanager:GetSecretValue
+```
+
+An IAM policy can restrict this action to a particular Secret ARN.
+
+This is conceptually similar to restricting a Kubernetes Role to a named Secret.
+
+The systems have different authorization models, but the underlying principles of identity, permissions, resource scope and least privilege are transferable.
+
+## 20.19 Final outcome
+
+This lesson took us from basic Secret creation to workload-level authentication and authorization.
+
+We created an application Secret, consumed it through environment variables and mounted files, and explored the security implications of both approaches.
+
+We then created a dedicated ServiceAccount, defined a namespace-scoped Role, connected them using a RoleBinding and deployed a Pod using that identity.
+
+Finally, we authenticated directly to the Kubernetes API from inside the Pod.
+
+The successful GET request and denied LIST request demonstrated that Kubernetes RBAC was enforcing the exact permissions we defined.
+
+The most important lesson:
+
+**Kubernetes permissions follow the identity making the API request, not simply the namespace in which a Pod runs.**
+
+## 20.20 Next steps
+
+- Implement and test `resourceNames` restrictions.
+- Compare Kubernetes RBAC with AWS IAM policies.
+- Explore Kubernetes Secret encryption at rest.
+- Explore external secret management and integration with cloud secret managers.
+
+This lesson established a foundation for understanding workload identity, Kubernetes security and cloud IAM.
