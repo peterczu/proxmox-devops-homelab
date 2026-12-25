@@ -4171,3 +4171,1152 @@ The most important lesson:
 - Explore external secret management and integration with cloud secret managers.
 
 This lesson established a foundation for understanding workload identity, Kubernetes security and cloud IAM.
+
+
+---
+
+# 21. Kubernetes Security Contexts — Controlling Container and Pod Privileges
+
+## 21.1 Learning objectives
+
+The objective of this lesson was to understand how Kubernetes Security Contexts control the security properties of Pods and containers.
+
+We explored how Kubernetes uses Linux security mechanisms to control:
+
+- The user and group identities under which containers run.
+- Whether containers can run as root.
+- Whether processes can escalate their privileges.
+- Which Linux capabilities are available to container processes.
+- Whether the container root filesystem is writable.
+- How volume permissions are affected by `fsGroup` and supplementary groups.
+- How seccomp restricts system calls.
+- How Pods can share host namespaces.
+- How `hostPath` volumes expose the underlying worker-node filesystem.
+
+The main goal was to understand that container security is not controlled by one setting. It is achieved through several Linux security mechanisms working together.
+
+## 21.2 Understanding container identity
+
+Linux containers use the host Linux kernel while maintaining isolation through mechanisms such as namespaces, capabilities and filesystem permissions.
+
+A process inside a container still has a Linux user ID (UID), group ID (GID), supplementary groups and associated privileges.
+
+Kubernetes Security Contexts allow us to configure several of these properties.
+
+An important distinction from this lesson was that running a process as root inside a container does not automatically mean that the process has unrestricted root access to the worker node.
+
+However, additional privileges, host namespace sharing, host filesystem mounts and excessive Linux capabilities can significantly increase the security risk.
+
+## 21.3 Controlling container identity: runAsUser, runAsGroup and runAsNonRoot
+
+Kubernetes provides three important Security Context fields for controlling the identity under which a container process runs.
+
+| Field | Purpose |
+|---|---|
+| `runAsUser` | Sets the Linux UID for the container process. |
+| `runAsGroup` | Sets the primary Linux GID for the container process. |
+| `runAsNonRoot` | Requires the container to run as a non-root user. |
+
+### 21.3.1 Inspecting the default container identity
+
+We first inspected the identity used by a container without explicitly configuring a Security Context.
+
+We also examined the NGINX processes to distinguish between the identity returned by `id` and the identities of individual processes.
+
+An important observation was that the default NGINX container runs with a root master process and non-root worker processes.
+
+This demonstrated that a container can contain processes running under different Linux identities.
+
+**Important distinction:** Running `id` through `kubectl exec` reports the identity of the process executing that command. It does not tell us the identity of every process inside the container.
+
+### 21.3.2 Setting a non-root identity
+
+We then configured a container to run with an explicit UID and GID.
+
+Example Security Context:
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 2000
+```
+
+The container process was configured to use:
+
+- UID `1000`
+- Primary GID `2000`
+
+We verified the identity from inside the container using:
+
+```bash
+id
+```
+
+The important lesson was that container processes use normal Linux UID and GID identities. These numeric identities are what the Linux kernel uses for permission checks.
+
+A username displayed by a command is simply a name associated with a numeric UID in the container's user database.
+
+### 21.3.3 Enforcing non-root execution
+
+We then introduced:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+```
+
+This tells Kubernetes that the container must not run as UID 0.
+
+We tested this requirement against a container configured to run as root.
+
+The Pod object was accepted by the Kubernetes API and scheduled, but the container failed to start because its configured identity violated the non-root requirement.
+
+This demonstrated an important distinction:
+
+- Kubernetes can accept a Pod specification.
+- The kubelet and container runtime still have to enforce the configured security requirements when starting the container.
+
+`runAsNonRoot: true` does not automatically select a non-root UID. We must configure an appropriate non-root identity, either explicitly or through an image configuration that provides one.
+
+**Lesson:** `runAsUser` selects the identity, while `runAsNonRoot` enforces the requirement that the identity must not be root.
+
+## 21.4 Controlling privilege escalation
+
+Linux processes can sometimes gain additional privileges when executing programs that have special permission bits or file capabilities.
+
+Kubernetes provides the `allowPrivilegeEscalation` field to control whether a container process can gain more privileges than its parent process.
+
+### 21.4.1 Disabling privilege escalation
+
+We tested:
+
+```yaml
+securityContext:
+  allowPrivilegeEscalation: false
+```
+
+This setting instructs the container runtime to enable Linux `no_new_privs` for the process.
+
+With `no_new_privs` enabled, processes cannot gain new privileges through mechanisms such as setuid and setgid executables or file capabilities.
+
+The important point is that this setting does not automatically:
+
+- Change the process UID.
+- Make the container run as non-root.
+- Drop Linux capabilities.
+- Make the container filesystem read-only.
+- Prevent all access to host resources.
+
+It specifically prevents privilege gains through supported execution mechanisms.
+
+### 21.4.2 Understanding the difference between security settings
+
+These settings address different security concerns:
+
+| Setting | What it controls |
+|---|---|
+| `runAsNonRoot: true` | Prevents the container from running as UID 0. |
+| `allowPrivilegeEscalation: false` | Prevents processes from gaining additional privileges through execution mechanisms. |
+| `privileged: false` | Does not request privileged container mode. |
+| `capabilities.drop: ["ALL"]` | Removes all Linux capabilities from the container process. |
+
+These controls complement one another. One does not replace the others.
+
+For example, a container could run as UID 0 while `allowPrivilegeEscalation` is false. It would still be running as root, even though it cannot gain additional privileges through the mechanisms restricted by `no_new_privs`.
+
+**Lesson:** Disabling privilege escalation is an important security control, but it does not automatically make a container non-root or remove its existing privileges.
+
+## 21.5 Linux capabilities
+
+Traditionally, Linux divided privileges into two broad categories:
+
+- Root (UID 0), which generally had extensive privileges.
+- Non-root users, who had restricted privileges.
+
+Linux capabilities provide a more granular permission model by dividing traditionally privileged operations into individual capabilities.
+
+Instead of giving a process broad privileges, Linux can grant it specific capabilities.
+
+Examples include:
+
+| Capability | Purpose |
+|---|---|
+| `CAP_NET_ADMIN` | Allows network administration operations. |
+| `CAP_NET_RAW` | Allows use of raw and packet sockets. |
+| `CAP_SYS_ADMIN` | Grants a broad collection of system administration privileges. |
+| `CAP_CHOWN` | Allows changing file ownership. |
+| `CAP_DAC_OVERRIDE` | Allows bypassing certain discretionary file permission checks. |
+
+### 21.5.1 Inspecting the default capabilities
+
+We inspected the Linux capability information exposed through:
+
+```bash
+cat /proc/self/status
+```
+
+We focused on these fields:
+
+```text
+CapPrm
+CapEff
+CapBnd
+```
+
+Their meanings:
+
+- `CapPrm`: Capabilities the process is permitted to use.
+- `CapEff`: Capabilities currently effective for the process.
+- `CapBnd`: The capability bounding set, which limits capabilities that can be acquired.
+
+Our default NGINX container showed non-zero capability values.
+
+This demonstrated that even when an application runs inside a container, Linux capabilities can still provide it with privileges beyond those of an ordinary unprivileged process.
+
+### 21.5.2 Dropping all capabilities
+
+We then tested:
+
+```yaml
+securityContext:
+  capabilities:
+    drop:
+      - ALL
+```
+
+We inspected `/proc/self/status` again.
+
+The observed result was that the capability sets we examined were zeroed.
+
+This demonstrated that Kubernetes can remove the Linux capabilities available to a container process.
+
+### 21.5.3 Why dropping capabilities matters
+
+An application may not need Linux capabilities to perform its normal function.
+
+For example, a simple web application serving HTTP traffic on an unprivileged port generally does not need broad system administration privileges.
+
+Dropping unnecessary capabilities reduces the operations an attacker could potentially perform if the application were compromised.
+
+A useful security configuration combines capability restrictions with other controls:
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+```
+
+The exact capabilities required depend on the application.
+
+**Lesson:** Running a container as non-root is not the only way to reduce privileges. Linux capabilities provide another layer of control over what a process can do.
+
+## 21.6 Read-only root filesystem
+
+A container normally has a writable root filesystem unless it is configured otherwise.
+
+This means that an application process may be able to create, modify or delete files inside its container filesystem, subject to Linux permissions.
+
+Kubernetes provides `readOnlyRootFilesystem` to restrict this behaviour.
+
+### 21.6.1 Making the container root filesystem read-only
+
+We tested:
+
+```yaml
+securityContext:
+  readOnlyRootFilesystem: true
+```
+
+This instructs the container runtime to mount the container's root filesystem as read-only.
+
+As a result, an application cannot write to locations in the container root filesystem unless a separate writable volume is mounted at the relevant location.
+
+This is useful because applications should ideally not need to modify their own container image filesystem at runtime.
+
+### 21.6.2 Providing writable temporary storage
+
+Some applications still require writable directories for temporary files, caches or runtime data.
+
+We tested this by mounting an `emptyDir` volume at `/tmp`.
+
+Example:
+
+```yaml
+spec:
+  containers:
+    - name: security-test
+      image: busybox
+      command: ["sh", "-c", "sleep 3600"]
+      securityContext:
+        readOnlyRootFilesystem: true
+      volumeMounts:
+        - name: temporary-storage
+          mountPath: /tmp
+
+  volumes:
+    - name: temporary-storage
+      emptyDir: {}
+```
+
+The container root filesystem remained read-only, but `/tmp` was writable because it was backed by a separate volume.
+
+### 21.6.3 Understanding the distinction
+
+There are two separate storage locations in this example:
+
+| Location | Behaviour |
+|---|---|
+| Container root filesystem | Read-only |
+| Mounted `/tmp` volume | Writable |
+
+This is an important Kubernetes design pattern.
+
+Instead of allowing an application to write anywhere in its container filesystem, we explicitly provide writable storage only where required.
+
+The same principle applies to other mounted volumes, including PVCs and NFS volumes. Their write behaviour depends on the mount configuration and the underlying filesystem permissions.
+
+**Lesson:** `readOnlyRootFilesystem: true` protects the container image filesystem. It does not automatically make every mounted volume read-only.
+
+## 21.7 Pod-level vs container-level Security Contexts
+
+Kubernetes supports Security Context configuration at two levels:
+
+1. Pod-level Security Context (`spec.securityContext`).
+2. Container-level Security Context (`spec.containers[].securityContext`).
+
+The distinction matters because some settings apply to the entire Pod, while others are specific to individual containers.
+
+### 21.7.1 Pod-level Security Context
+
+Example:
+
+```yaml
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 2000
+    runAsNonRoot: true
+    fsGroup: 3000
+```
+
+These settings establish security defaults for the Pod's containers, where the particular field supports Pod-level configuration.
+
+For example, containers inherit the configured UID and primary GID unless they have corresponding container-level overrides.
+
+### 21.7.2 Container-level Security Context
+
+Example:
+
+```yaml
+spec:
+  containers:
+    - name: app
+      image: busybox
+      securityContext:
+        runAsUser: 2001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+```
+
+These settings apply specifically to this container.
+
+Container-level settings can override corresponding Pod-level settings.
+
+### 21.7.3 Important distinction
+
+Not every Security Context field can be configured at both levels.
+
+| Pod-level | Container-level |
+|---|---|
+| `runAsUser` | `runAsUser` |
+| `runAsGroup` | `runAsGroup` |
+| `runAsNonRoot` | `runAsNonRoot` |
+| `fsGroup` | Not available |
+| `supplementalGroups` | Not available |
+| `allowPrivilegeEscalation` | `allowPrivilegeEscalation` |
+| Not available | `readOnlyRootFilesystem` |
+| Not available | `capabilities` |
+| Not available | `privileged` |
+| Not available | `seccompProfile` can be configured at either level |
+
+### 21.7.4 What we learned
+
+We tested the relationship between Pod-level and container-level security configuration.
+
+The key observation was that the Pod-level configuration provides defaults, while a container can override applicable fields.
+
+This is particularly useful when a Pod contains multiple containers that need different security settings.
+
+For example, an application container might require a different UID from a sidecar container, while both can inherit the same Pod-level supplementary group configuration.
+
+**Lesson:** Pod-level Security Contexts establish shared defaults, while container-level Security Contexts allow individual containers to have more specific restrictions.
+
+## 21.8 fsGroup and supplementaryGroups
+
+Linux filesystem permissions are based on user ownership, group ownership and permission bits.
+
+Kubernetes provides `fsGroup` and `supplementalGroups` to help control group-based access to mounted storage and processes.
+
+### 21.8.1 Understanding fsGroup
+
+We tested the following Pod-level Security Context:
+
+```yaml id="m7g8c2"
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 2000
+    fsGroup: 3000
+```
+
+The configured identities were:
+
+| Setting | Value |
+|---|---:|
+| UID | 1000 |
+| Primary GID | 2000 |
+| fsGroup | 3000 |
+
+`fsGroup` adds the configured group as a supplementary group for the container processes.
+
+It also allows Kubernetes to apply group ownership and permission changes to supported mounted volumes, depending on the volume type and driver behaviour.
+
+### 21.8.2 Observing directory ownership
+
+We inspected the mounted directory using:
+
+```bash id="f4r3kq"
+ls -ld /data
+```
+
+Our observed output was:
+
+```text id="q7e1nc"
+drwxrwsrwx 2 root 3000 ...
+```
+
+This showed:
+
+- Owner: `root`
+- Group: `3000`
+- Permissions: `rwxrwsrwx`
+- The `s` in the group permission position indicates the setgid bit.
+
+The setgid bit on a directory causes newly created files and subdirectories to inherit the directory's group ownership.
+
+We then created a file from inside the container and inspected its ownership.
+
+The observed file was owned by UID `1000` and GID `3000`.
+
+This demonstrated how `fsGroup` can help workloads share access to files through group ownership.
+
+### 21.8.3 Understanding supplementalGroups
+
+We also tested:
+
+```yaml id="j2p4xv"
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 2000
+    supplementalGroups:
+      - 4000
+      - 5000
+```
+
+We inspected the container identity using:
+
+```bash id="e4n6yc"
+id
+```
+
+The resulting identity included:
+
+- UID `1000`
+- Primary GID `2000`
+- Supplementary groups `4000` and `5000`
+
+` supplementalGroups` adds additional Linux group memberships to the process.
+
+Unlike `fsGroup`, it does not have the same volume ownership-management role.
+
+### 21.8.4 fsGroup vs supplementalGroups
+
+| Feature | fsGroup | supplementalGroups |
+|---|---|---|
+| Adds a supplementary group | Yes | Yes |
+| Can affect supported volume ownership and permissions | Yes | No |
+| Configured at Pod level | Yes | Yes |
+| Useful for group-based storage access | Yes | Yes, when existing ownership and permissions match |
+
+An important point from this experiment is that group membership alone does not guarantee write access.
+
+The filesystem's actual ownership and permission bits still determine whether a process can read, write or execute files.
+
+Storage backends such as NFS can also impose additional restrictions through server-side ownership, export options and permission settings.
+
+**Lesson:** `fsGroup` and `supplementalGroups` influence Linux group membership, but successful filesystem access still depends on the underlying storage permissions.
+
+## 21.9 Seccomp — System call filtering
+
+Seccomp (Secure Computing Mode) is a Linux kernel security mechanism that restricts the system calls a process can make.
+
+Applications interact with the Linux kernel through system calls.
+
+Examples include operations involving:
+
+- File access.
+- Process creation.
+- Memory management.
+- Networking.
+- System administration.
+
+A compromised application could potentially abuse available system calls to perform unwanted operations.
+
+Seccomp allows us to restrict the system calls available to a process.
+
+### 21.9.1 Inspecting the default seccomp status
+
+We inspected the process security information using:
+
+```bash
+cat /proc/self/status
+```
+
+We focused on:
+
+```text
+Seccomp:
+Seccomp_filters:
+```
+
+Our baseline container showed:
+
+```text
+Seccomp: 0
+```
+
+This indicated that the inspected process was not operating under seccomp filtering.
+
+### 21.9.2 Applying RuntimeDefault
+
+We then configured a Pod to use the runtime's default seccomp profile:
+
+```yaml
+securityContext:
+  seccompProfile:
+    type: RuntimeDefault
+```
+
+We inspected `/proc/self/status` again.
+
+The observed result was:
+
+```text
+Seccomp: 2
+Seccomp_filters: 1
+```
+
+This demonstrated that seccomp filtering was active.
+
+The values mean:
+
+| Field | Value | Meaning |
+|---|---:|---|
+| `Seccomp` | 0 | Seccomp disabled |
+| `Seccomp` | 2 | Seccomp filtering mode |
+| `Seccomp_filters` | 1 | One seccomp filter is attached |
+
+### 21.9.3 Understanding RuntimeDefault
+
+`RuntimeDefault` instructs the container runtime to apply its default seccomp profile.
+
+The profile restricts selected system calls according to the runtime's security policy.
+
+It is important to understand that the exact profile is runtime-dependent. Different container runtimes or versions may apply different default restrictions.
+
+In our homelab, the container runtime is containerd.
+
+### 21.9.4 Seccomp and other security controls
+
+Seccomp works alongside other Linux security mechanisms.
+
+| Security mechanism | Main responsibility |
+|---|---|
+| UID/GID | Controls process identity |
+| Linux capabilities | Controls privileged operations |
+| Seccomp | Filters system calls |
+| Linux namespaces | Isolates system resources |
+| Filesystem permissions | Controls file access |
+
+**Lesson:** Seccomp reduces the system calls available to a container process. It is another layer of defence, not a replacement for non-root execution, capability restrictions or filesystem permissions.
+
+## 21.10 Host namespaces — Sharing worker-node resources
+
+Kubernetes normally isolates Pods from the underlying worker node using Linux namespaces.
+
+Namespaces provide isolation for resources such as:
+
+- Process IDs (PID).
+- Network interfaces and routing.
+- Inter-process communication (IPC).
+
+Kubernetes allows a Pod to share selected host namespaces through specific Pod specification fields.
+
+We explored three settings:
+
+- `hostPID`
+- `hostNetwork`
+- `hostIPC`
+
+### 21.10.1 hostPID — Sharing the host process namespace
+
+Normally, a container has its own PID namespace.
+
+We first inspected a normal Pod and compared its process view with the worker node.
+
+Inside the normal container, we observed that its main process appeared as PID 1.
+
+The worker node, however, had many other processes running.
+
+We also inspected process namespace information through:
+
+```bash
+cat /proc/self/status
+```
+
+We focused on the `NSpid` field.
+
+A process in a nested PID namespace can have different PID values at different namespace levels.
+
+We then deployed another Pod with:
+
+```yaml
+spec:
+  hostPID: true
+```
+
+The Pod was pinned to worker2 using a node selector.
+
+With `hostPID: true`, the container shared the worker node's PID namespace.
+
+We could now see worker-node processes from inside the Pod.
+
+The `NSpid` observation also changed: the process had a single PID value corresponding to its host PID rather than separate nested namespace values.
+
+Importantly, the Pod still ran with:
+
+- UID `1000`.
+- Dropped Linux capabilities.
+- `RuntimeDefault` seccomp profile.
+
+This demonstrated that sharing the host PID namespace does not automatically make a container root or grant it every Linux capability.
+
+However, it exposes information about host processes and can increase the risk of process inspection or interaction, depending on the permissions available.
+
+**Lesson:** `hostPID: true` removes PID namespace isolation between the Pod and its worker node. It does not automatically remove every other security boundary.
+
+### 21.10.2 hostNetwork — Sharing the host network namespace
+
+Normally, every Kubernetes Pod receives its own network namespace.
+
+This provides an isolated network environment with its own:
+
+- Network interfaces.
+- IP address.
+- Routing table.
+- Network configuration.
+- Network port space.
+
+We first inspected a normal Pod.
+
+Inside the Pod, we ran:
+
+```bash
+hostname -i
+cat /proc/net/dev
+```
+
+The Pod had its own Kubernetes Pod IP:
+
+```text
+10.244.36.244
+```
+
+Its network interface listing showed only:
+
+```text
+lo
+eth0
+```
+
+We then compared this with the worker node's interfaces.
+
+Worker1 (`192.168.8.218`) had interfaces including:
+
+```text
+lo
+eth0
+vxlan.calico
+```
+
+This demonstrated that the normal Pod was operating in its own network namespace rather than directly sharing the worker's network namespace.
+
+#### Testing hostNetwork
+
+We then deployed a Pod with:
+
+```yaml
+spec:
+  hostNetwork: true
+```
+
+The Pod was scheduled on worker2.
+
+Inside the Pod, we inspected its IP address and network interfaces.
+
+The Pod reported:
+
+```text
+192.168.8.134
+```
+
+This was worker2's own IP address.
+
+Its network interface listing also exposed the worker's network interfaces, including:
+
+```text
+lo
+eth0
+vxlan.calico
+```
+
+This demonstrated that the Pod was sharing the worker's network namespace.
+
+#### Testing connectivity to Proxmox
+
+We then tested whether the Pod could reach the Proxmox management interface.
+
+The command was:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m command -a \
+  "kubectl exec security-test-hostnetwork -n web-lab -- curl -k -I --connect-timeout 5 https://192.168.8.102:8006"
+```
+
+The response included:
+
+```text
+HTTP/1.1 501 method 'HEAD' not available
+Server: pve-api-daemon/3.0
+```
+
+The HTTP 501 response was important.
+
+It did not indicate a network connectivity failure. The request successfully reached the Proxmox API service, but the service did not support the HTTP HEAD method used by `curl -I`.
+
+This demonstrated that the Pod could reach the Proxmox management interface through the worker's network namespace.
+
+#### Security implications
+
+With `hostNetwork: true`, a Pod shares the worker's network namespace.
+
+This means:
+
+- It uses the host's network interfaces.
+- It uses the host's routing configuration.
+- It shares the host's network port space.
+- It can potentially reach services accessible from the worker node.
+
+Port conflicts are also possible because the Pod and host use the same network namespace.
+
+However, sharing the network namespace does not automatically grant root privileges or unrestricted access to every network destination. Routing, firewalls and other security controls still apply.
+
+**Lesson:** `hostNetwork: true` removes network namespace isolation. A Pod can operate directly within the worker node's network environment, so this setting should only be used when there is a clear operational requirement.
+
+### 21.10.3 hostIPC — Sharing the host IPC namespace
+
+IPC stands for Inter-Process Communication.
+
+Linux provides mechanisms that allow processes to communicate and exchange data.
+
+Examples include:
+
+- System V shared memory.
+- System V message queues.
+- System V semaphores.
+- POSIX message queues.
+
+Linux IPC namespaces isolate these IPC resources between different namespace environments.
+
+#### Inspecting the default IPC namespace
+
+We first inspected the IPC namespace identifier of a normal Pod:
+
+```bash id="g6n4ab"
+readlink /proc/self/ns/ipc
+```
+
+The observed identifier was:
+
+```text id="b3v6wq"
+ipc:[4026533335]
+```
+
+We then inspected the worker2 IPC namespace:
+
+```bash id="f4n8qk"
+readlink /proc/self/ns/ipc
+```
+
+The worker reported:
+
+```text id="z5k8vt"
+ipc:[4026531839]
+```
+
+The different identifiers demonstrated that the normal Pod had its own IPC namespace.
+
+#### Deploying a Pod with hostIPC
+
+We then created a Pod with:
+
+```yaml id="p5k2vn"
+spec:
+  hostIPC: true
+```
+
+The Pod was pinned to worker2 using a node selector.
+
+We inspected its IPC namespace identifier again.
+
+The Pod reported:
+
+```text id="r8v3qm"
+ipc:[4026531839]
+```
+
+This matched the worker2 IPC namespace identifier.
+
+The experiment confirmed that the Pod was sharing the worker node's IPC namespace.
+
+#### Security implications
+
+With `hostIPC: true`, processes inside the Pod can potentially interact with IPC resources belonging to processes on the worker node.
+
+However, sharing the IPC namespace does not automatically:
+
+- Make the container run as root.
+- Grant additional Linux capabilities.
+- Disable filesystem permissions.
+- Mount the host's `/dev/shm` automatically.
+
+Access to individual IPC resources is still subject to the applicable Linux permissions and security restrictions.
+
+**Lesson:** `hostIPC: true` removes IPC namespace isolation between the Pod and its worker node. Like `hostPID` and `hostNetwork`, it should only be enabled when there is a justified operational requirement.
+
+## 21.11 hostPath — Accessing the worker-node filesystem
+
+A `hostPath` volume mounts a file or directory from the worker node's filesystem into a container.
+
+Unlike `emptyDir`, which Kubernetes creates and manages for a Pod, `hostPath` exposes an existing path from the underlying node.
+
+This can be useful for certain infrastructure workloads, but it introduces additional security risks because a Pod can access files that belong to the worker node.
+
+### 21.11.1 Mounting a host file read-only
+
+We first created a Pod named:
+
+```text
+security-test-hostpath
+```
+
+The Pod was pinned to worker2.
+
+Its container used the following security configuration:
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 2000
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+```
+
+We mounted the worker's `/etc/hostname` file into the container.
+
+The relevant volume configuration was:
+
+```yaml
+volumeMounts:
+  - name: host-hostname
+    mountPath: /host/hostname
+    readOnly: true
+
+volumes:
+  - name: host-hostname
+    hostPath:
+      path: /etc/hostname
+      type: File
+```
+
+We inspected the mounted file:
+
+```bash
+kubectl exec security-test-hostpath -n web-lab -- cat /host/hostname
+```
+
+Observed output:
+
+```text
+k8s-worker-02
+```
+
+This confirmed that the container was reading the actual hostname file from worker2.
+
+We also checked the container identity:
+
+```bash
+kubectl exec security-test-hostpath -n web-lab -- id
+```
+
+The container was running as:
+
+```text
+uid=1000 gid=2000 groups=2000
+```
+
+#### Verifying the read-only mount
+
+We inspected the mount table:
+
+```bash
+kubectl exec security-test-hostpath -n web-lab -- \
+  grep '/host/hostname' /proc/mounts
+```
+
+Observed output:
+
+```text
+/dev/sda1 /host/hostname ext4 ro,relatime,discard,errors=remount-ro,commit=30 0 0
+```
+
+The important part was:
+
+```text
+ro
+```
+
+This indicated that the mount was read-only.
+
+We also attempted to write to the mounted file and confirmed that the operation was denied.
+
+**Observation:** The container could read a real file from the worker node while the read-only mount prevented modifications through that mount.
+
+### 21.11.2 Mounting a writable host directory
+
+We then tested a writable `hostPath` directory.
+
+First, we created a directory directly on worker2:
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m shell -a \
+  "mkdir -p /tmp/k8s-hostpath-lab && chmod 0777 /tmp/k8s-hostpath-lab && ls -ld /tmp/k8s-hostpath-lab"
+```
+
+The directory was initially created with permissions allowing the non-root container process to write to it.
+
+We then deployed a Pod named:
+
+```text
+security-test-hostpath-writable
+```
+
+It was also pinned to worker2.
+
+The container used the same non-root security restrictions:
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 2000
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+```
+
+The host directory was mounted at `/host-data`:
+
+```yaml
+volumeMounts:
+  - name: host-data
+    mountPath: /host-data
+
+volumes:
+  - name: host-data
+    hostPath:
+      path: /tmp/k8s-hostpath-lab
+      type: Directory
+```
+
+Inside the container, we created a file:
+
+```bash
+kubectl exec security-test-hostpath-writable -n web-lab -- \
+  sh -c 'echo "Created from inside Kubernetes Pod" > /host-data/test.txt'
+```
+
+We then inspected the same directory directly on worker2.
+
+The file was present, confirming that a write performed inside the container had modified the worker node's filesystem.
+
+This demonstrated that a `hostPath` mount is not an isolated copy of the directory. It exposes the underlying host path.
+
+### 21.11.3 Testing Linux filesystem permissions
+
+Next, we changed the host directory permissions from `0777` to `0755`.
+
+We ran:
+
+```bash
+ansible k8s-worker-02 -i ~/ansible-lab/inventory.ini \
+  -b -m shell -a \
+  "chmod 0755 /tmp/k8s-hostpath-lab && ls -ld /tmp/k8s-hostpath-lab"
+```
+
+The directory was owned by root and no longer allowed other users to write to it.
+
+We then attempted another write from the container:
+
+```bash
+kubectl exec security-test-hostpath-writable -n web-lab -- \
+  sh -c 'echo "This should fail" > /host-data/restricted.txt'
+```
+
+The operation was denied with:
+
+```text
+Permission denied
+```
+
+This was an important result.
+
+The container was still running with:
+
+- UID `1000`.
+- Primary GID `2000`.
+- No Linux capabilities.
+- Privilege escalation disabled.
+- RuntimeDefault seccomp.
+
+However, the host directory was owned by root and had permissions `0755`.
+
+The process could not write because its numeric UID and GID did not satisfy the directory's write permissions.
+
+### 21.11.4 Inspecting the files on worker2
+
+We finally inspected the directory on the worker node.
+
+The observed output was:
+
+```text
+total 12K
+drwxr-xr-x  2 root   root 4.0K Dec 25 01:10 .
+drwxrwxrwt 14 root   root 4.0K Dec 25 01:15 ..
+-rw-r--r--  1 devops 2000   35 Dec 25 01:10 test.txt
+```
+
+This confirmed:
+
+- The directory was owned by `root:root`.
+- Its permissions were `0755`.
+- `test.txt` still existed.
+- The file was owned by UID `1000` and GID `2000`.
+- `restricted.txt` was not created.
+
+The host displayed the username `devops` for UID `1000`, because that UID mapped to the `devops` account in the worker's user database.
+
+The important point is that Linux permission checks use numeric UID and GID values, not the usernames displayed by `ls`.
+
+### 21.11.5 Security implications of hostPath
+
+`hostPath` is powerful because it exposes the worker node's actual filesystem to a Pod.
+
+Depending on the path and mount permissions, a workload could:
+
+- Read host configuration files.
+- Access application or infrastructure data.
+- Modify files on the worker node.
+- Interfere with node-level services.
+- Potentially compromise the worker if sensitive paths are exposed with excessive permissions.
+
+A read-only mount reduces the ability to modify files through that mount, but it does not eliminate the risks of exposing sensitive host information.
+
+Mounting the host root filesystem (`/`) would be particularly dangerous and was deliberately not tested.
+
+Kubernetes generally recommends avoiding `hostPath` unless there is a clear operational requirement.
+
+**Lesson:** A container running as non-root with all capabilities dropped can still access host files through a `hostPath` volume when the mounted path and Linux filesystem permissions allow it. Container security controls and host filesystem permissions must be considered together.
+
+## 21.12 Security lessons and key takeaways
+
+This lesson demonstrated that Kubernetes container security relies on several Linux security mechanisms working together.
+
+The major lessons were:
+
+1. **Identity matters:** `runAsUser` and `runAsGroup` determine the Linux identity of container processes.
+2. **Non-root execution matters:** `runAsNonRoot` prevents a container from starting with UID 0.
+3. **Privilege escalation is separate:** `allowPrivilegeEscalation: false` enables Linux `no_new_privs`; it does not automatically remove existing privileges.
+4. **Capabilities matter:** Dropping unnecessary Linux capabilities reduces the privileged operations available to a process.
+5. **Filesystem protection matters:** `readOnlyRootFilesystem` prevents writes to the container root filesystem while separately mounted volumes can remain writable.
+6. **Group ownership matters:** `fsGroup` and `supplementalGroups` influence group-based access, but actual filesystem permissions still determine access.
+7. **System calls matter:** Seccomp can restrict the system calls available to a container process.
+8. **Namespace isolation matters:** `hostPID`, `hostNetwork` and `hostIPC` expose selected worker-node resources by sharing host namespaces.
+9. **Host filesystem exposure matters:** `hostPath` can expose real worker-node files and directories to containers.
+10. **Security is layered:** No single Security Context setting provides complete container isolation.
+
+The experiments also reinforced that Kubernetes does not replace Linux security. Kubernetes configures and orchestrates many of the underlying Linux security mechanisms.
+
+## 21.13 Final outcome
+
+This lesson took us from basic container identity controls to understanding how Kubernetes security interacts with the underlying Linux kernel.
+
+We configured container users and groups, enforced non-root execution, disabled privilege escalation, dropped Linux capabilities and enabled a read-only root filesystem.
+
+We then explored Pod-level and container-level Security Contexts, tested `fsGroup` and `supplementalGroups`, and inspected seccomp filtering.
+
+Finally, we examined the isolation boundaries between Pods and their worker nodes through `hostPID`, `hostNetwork` and `hostIPC`.
+
+Our final experiments with `hostPath` demonstrated that a container can access the actual worker-node filesystem when a host path is mounted into it. We also proved that Linux numeric UID/GID ownership and filesystem permission bits continue to control access across the container boundary.
+
+The most important lesson:
+
+**Kubernetes container security is built on Linux security mechanisms. Running a container does not remove the need to understand Linux identities, capabilities, namespaces, system calls and filesystem permissions.**
+
+## 21.14 Next steps
+
+- Explore Pod Security Standards and Pod Security Admission.
+- Understand how Kubernetes enforces security policies at namespace level.
+- Explore how security policies prevent workloads from requesting dangerous privileges.
+- Connect workload security with Kubernetes RBAC and NetworkPolicies.
+- Later, explore how Kubernetes security events and logs can feed into monitoring and SIEM systems.
+
+This lesson established a foundation for understanding workload isolation, least privilege and Kubernetes security enforcement.
+

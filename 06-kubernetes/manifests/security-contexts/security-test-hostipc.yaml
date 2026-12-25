@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: security-test-hostipc
+  namespace: web-lab
+spec:
+  hostIPC: true
+  nodeSelector:
+    kubernetes.io/hostname: k8s-worker-02
+  containers:
+    - name: test
+      image: busybox:latest
+      command: ["sh", "-c", "sleep 3600"]
