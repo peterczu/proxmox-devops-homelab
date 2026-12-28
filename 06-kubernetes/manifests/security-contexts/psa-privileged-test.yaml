@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-privileged-test
+  namespace: web-lab
+spec:
+  containers:
+    - name: test
+      image: ubuntu:24.04
+      command: ["sleep", "3600"]
+      securityContext:
+        privileged: true

@@ -5320,3 +5320,478 @@ The most important lesson:
 
 This lesson established a foundation for understanding workload isolation, least privilege and Kubernetes security enforcement.
 
+
+# 22. Pod Security Standards and Pod Security Admission
+
+## 22.1 Introduction
+
+In Lesson 21, we explored Kubernetes Security Contexts and how they control the security configuration of individual Pods and containers.
+
+However, Security Contexts alone do not guarantee that users will configure workloads securely.
+
+A user with permission to create Pods could still submit a manifest requesting dangerous privileges, such as:
+
+- Privileged containers.
+- Host namespace access.
+- HostPath volume mounts.
+- Running containers as root.
+- Unrestricted Linux capabilities.
+
+Kubernetes provides Pod Security Standards (PSS) and Pod Security Admission (PSA) to establish and enforce security requirements at namespace level.
+
+The objective of this lesson is to understand how Kubernetes evaluates Pod security configurations and prevents workloads from violating defined security policies.
+
+## 22.2 Pod Security Standards
+
+Pod Security Standards define three security policy levels.
+
+### Privileged
+
+The Privileged policy is the least restrictive.
+
+It allows almost all Pod configurations, including configurations that would be prohibited by Baseline or Restricted.
+
+It is intended for trusted system workloads that require extensive privileges.
+
+### Baseline
+
+The Baseline policy provides a reasonable level of security by preventing known privilege-escalation risks.
+
+It restricts configurations such as:
+
+- Privileged containers.
+- Host namespace sharing.
+- Dangerous hostPath configurations.
+- Unrestricted Linux capabilities.
+
+Baseline still permits some configurations that Restricted prohibits, including running containers as root.
+
+### Restricted
+
+Restricted is the most restrictive standard.
+
+It applies stronger security requirements, including:
+
+- Containers must run as non-root.
+- Privilege escalation must be disabled.
+- Linux capabilities must be dropped.
+- Seccomp must use RuntimeDefault or Localhost.
+- Host namespace access and other risky configurations are prohibited.
+
+Restricted is intended for workloads that should operate with least privilege.
+
+## 22.3 Pod Security Admission
+
+Pod Security Admission is a built-in Kubernetes admission controller that evaluates Pods against Pod Security Standards.
+
+It uses namespace labels to determine which security policy applies.
+
+PSA operates in three modes:
+
+| Mode | Behaviour |
+|---|---|
+| enforce | Rejects Pods that violate the selected policy. |
+| audit | Adds policy violation information to API audit events. |
+| warn | Allows the Pod but returns warnings to the user. |
+
+The three modes can use different policy levels in the same namespace.
+
+For example:
+
+- enforce=baseline
+- warn=restricted
+- audit=restricted
+
+This allows administrators to enforce a minimum security level while identifying workloads that need additional hardening.
+
+Audit information is added to API audit events. Whether those events are retained and accessible depends on the API server's audit logging configuration.
+
+## 22.4 Inspecting namespace Pod Security labels
+
+We first inspected the existing namespace labels:
+
+```bash
+kubectl get namespaces --show-labels
+```
+
+The output showed that the Calico namespaces already had Privileged enforcement labels.
+
+The `web-lab` namespace did not have explicit Pod Security labels.
+
+This meant that no restrictive namespace-level policy had been configured for our test workloads.
+
+Modern Kubernetes enables Pod Security Admission by default unless it is explicitly disabled.
+
+We also inspected the API server manifest:
+
+```bash
+sudo grep -n 'enable-admission-plugins\|disable-admission-plugins' \
+  /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+Observed output:
+
+```text
+19:    - --enable-admission-plugins=NodeRestriction
+```
+
+The presence of NodeRestriction in this argument does not mean that it is the only enabled admission plugin. Kubernetes also enables its default admission plugins unless they are explicitly disabled.
+
+## 22.5 Testing a privileged Pod without restrictive enforcement
+
+We created the following test manifest:
+
+`06-kubernetes/manifests/security-contexts/psa-privileged-test.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-privileged-test
+  namespace: web-lab
+spec:
+  containers:
+    - name: test
+      image: ubuntu:24.04
+      command: ["sleep", "3600"]
+      securityContext:
+        privileged: true
+```
+
+We copied the manifest to the control plane:
+
+```bash
+ansible k8s_control_plane -i ~/ansible-lab/inventory.ini \
+  -m copy \
+  -a "src=06-kubernetes/manifests/security-contexts/psa-privileged-test.yaml dest=/tmp/psa-privileged-test.yaml"
+```
+
+We applied it:
+
+```bash
+kubectl apply -f /tmp/psa-privileged-test.yaml
+```
+
+The Pod was successfully created and reached Running.
+
+This demonstrated that the namespace's default enforcement level permitted the privileged workload.
+
+## 22.6 Configuring Baseline warning and audit modes
+
+We added Baseline warning and audit labels to `web-lab`:
+
+```bash
+kubectl label namespace web-lab \
+  pod-security.kubernetes.io/warn=baseline \
+  pod-security.kubernetes.io/audit=baseline \
+  pod-security.kubernetes.io/warn-version=v1.37 \
+  pod-security.kubernetes.io/audit-version=v1.37 \
+  --overwrite
+```
+
+We deleted the existing test Pod and recreated it so the new policy would be evaluated during admission.
+
+```bash
+kubectl delete pod psa-privileged-test -n web-lab
+
+kubectl apply -f /tmp/psa-privileged-test.yaml
+```
+
+Observed output:
+
+```text
+pod/psa-privileged-test created
+
+Warning: would violate PodSecurity "baseline:v1.37":
+privileged (container "test" must not set securityContext.privileged=true)
+```
+
+The Pod was admitted despite the warning.
+
+This demonstrated that warning mode identifies policy violations without rejecting the workload.
+
+Changing namespace labels does not automatically re-evaluate existing Pods. We recreated the Pod to observe the new policy.
+
+## 22.7 Enabling Baseline enforcement
+
+We enabled Baseline enforcement:
+
+```bash
+kubectl label namespace web-lab \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/enforce-version=v1.37 \
+  --overwrite
+```
+
+We deleted the existing privileged Pod and attempted to recreate it:
+
+```bash
+kubectl delete pod psa-privileged-test -n web-lab
+
+kubectl apply -f /tmp/psa-privileged-test.yaml
+```
+
+Observed rejection:
+
+```text
+Error from server (Forbidden):
+violates PodSecurity "baseline:v1.37":
+
+privileged (container "test" must not set securityContext.privileged=true)
+```
+
+The API server rejected the Pod during admission.
+
+Unlike warning mode, enforcement prevented the non-compliant Pod from being created.
+
+## 22.8 Comparing Baseline and Restricted
+
+Baseline and Restricted do not enforce identical requirements.
+
+A configuration that is accepted by Baseline may still violate Restricted.
+
+For example, Baseline allows containers to run as root, provided they do not violate other Baseline requirements.
+
+Restricted requires workloads to run as non-root and satisfy additional security controls.
+
+We changed the warning and audit policies to Restricted while keeping Baseline enforcement:
+
+```bash
+kubectl label namespace web-lab \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted \
+  pod-security.kubernetes.io/warn-version=v1.37 \
+  pod-security.kubernetes.io/audit-version=v1.37 \
+  --overwrite
+```
+
+We created another test manifest:
+
+`06-kubernetes/manifests/security-contexts/psa-restricted-test.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-restricted-test
+  namespace: web-lab
+spec:
+  containers:
+    - name: test
+      image: ubuntu:24.04
+      command: ["sleep", "3600"]
+      securityContext:
+        runAsUser: 0
+```
+
+We copied and applied the manifest.
+
+```bash
+kubectl apply -f /tmp/psa-restricted-test.yaml
+```
+
+The Pod was admitted because Baseline enforcement was still active.
+
+However, Kubernetes returned five Restricted policy violations:
+
+```text
+Warning: would violate PodSecurity "restricted:v1.37":
+
+allowPrivilegeEscalation != false
+
+unrestricted capabilities
+
+runAsNonRoot != true
+
+runAsUser=0
+
+seccompProfile
+```
+
+This demonstrated that the workload satisfied Baseline but did not satisfy Restricted.
+
+## 22.9 Understanding the Restricted violations
+
+The five violations identified the following missing security controls.
+
+| Violation | Required configuration |
+|---|---|
+| allowPrivilegeEscalation | Set to false. |
+| unrestricted capabilities | Drop ALL capabilities. |
+| runAsNonRoot | Set to true. |
+| runAsUser=0 | Use a non-zero UID. |
+| seccompProfile | Set to RuntimeDefault or Localhost. |
+
+These controls reinforce the principles explored in Lesson 21.
+
+## 22.10 Creating a Restricted-compliant Pod
+
+We created a compliant test manifest:
+
+`06-kubernetes/manifests/security-contexts/psa-restricted-compliant.yaml`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psa-restricted-compliant
+  namespace: web-lab
+spec:
+  containers:
+    - name: test
+      image: ubuntu:24.04
+      command: ["sleep", "3600"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
+```
+
+We copied and applied the manifest.
+
+```bash
+kubectl apply -f /tmp/psa-restricted-compliant.yaml
+```
+
+The Pod was successfully admitted and reached Running without Restricted policy warnings.
+
+This demonstrated that a properly configured workload could satisfy the Restricted policy.
+
+## 22.11 Enabling Restricted enforcement
+
+We changed the namespace enforcement level from Baseline to Restricted:
+
+```bash
+kubectl label namespace web-lab \
+  pod-security.kubernetes.io/enforce=restricted \
+  pod-security.kubernetes.io/enforce-version=v1.37 \
+  --overwrite
+```
+
+We then attempted to recreate the root-user test Pod:
+
+```bash
+kubectl apply -f /tmp/psa-restricted-test.yaml
+```
+
+Observed rejection:
+
+```text
+Error from server (Forbidden):
+
+violates PodSecurity "restricted:v1.37":
+
+allowPrivilegeEscalation != false
+
+unrestricted capabilities
+
+runAsNonRoot != true
+
+runAsUser=0
+
+seccompProfile
+```
+
+The API server rejected the workload because it violated Restricted requirements.
+
+The existing compliant Pod continued running.
+
+This demonstrated that Restricted enforcement rejects workloads that do not satisfy the selected security standard.
+
+## 22.12 Final namespace policy
+
+After the experiments, we verified the namespace labels:
+
+```bash
+kubectl get namespace web-lab --show-labels
+```
+
+Observed final configuration:
+
+```text
+pod-security.kubernetes.io/enforce=restricted
+pod-security.kubernetes.io/enforce-version=v1.37
+pod-security.kubernetes.io/warn=restricted
+pod-security.kubernetes.io/warn-version=v1.37
+pod-security.kubernetes.io/audit=restricted
+pod-security.kubernetes.io/audit-version=v1.37
+```
+
+For the final homelab configuration, we changed enforcement back to Baseline while retaining Restricted warning and audit policies:
+
+```bash
+kubectl label namespace web-lab \
+  pod-security.kubernetes.io/enforce=baseline \
+  --overwrite
+```
+
+The intended final policy is:
+
+| Mode | Policy | Version |
+|---|---|---|
+| enforce | Baseline | v1.37 |
+| warn | Restricted | v1.37 |
+| audit | Restricted | v1.37 |
+
+This configuration provides Baseline enforcement while identifying workloads that do not yet satisfy Restricted.
+
+It also avoids unexpectedly blocking future workload recreation because of stricter Restricted requirements.
+
+## 22.13 Cleaning up test workloads
+
+After completing the experiments, we removed the temporary test Pods.
+
+The test manifests were retained in the Git repository for future reference and reproduction.
+
+The temporary workloads included:
+
+- psa-privileged-test
+- psa-restricted-test
+- psa-restricted-compliant
+
+We confirmed that the test Pods had been cleaned up.
+
+## 22.14 Key takeaways
+
+This lesson demonstrated how Kubernetes can enforce workload security at namespace level.
+
+Important concepts:
+
+1. Pod Security Standards define Privileged, Baseline and Restricted security levels.
+2. Pod Security Admission evaluates workloads against namespace policies.
+3. Warning mode identifies violations without blocking workloads.
+4. Audit mode adds violation information to API audit events.
+5. Enforcement mode rejects non-compliant workloads.
+6. Baseline prevents several known privilege-escalation risks but still permits some configurations, including running as root.
+7. Restricted applies stronger security requirements, including non-root execution, capability restrictions and seccomp.
+8. Policy versions can be pinned to avoid unexpected changes when Kubernetes policy definitions evolve.
+9. Existing Pods are not automatically terminated when namespace enforcement labels change.
+10. Security Contexts configure workload security, while PSA provides namespace-level admission enforcement.
+
+Pod Security Admission complements the other Kubernetes security mechanisms explored in earlier lessons:
+
+- NetworkPolicies control network communication.
+- RBAC controls access to the Kubernetes API.
+- Secrets provide a mechanism for managing sensitive application configuration.
+- Security Contexts configure Linux security properties for workloads.
+- Pod Security Admission prevents Pods from being admitted when they violate namespace security policies.
+
+## 22.15 Final outcome
+
+We successfully configured and tested Pod Security Admission in our Proxmox Kubernetes homelab.
+
+We demonstrated the difference between warning and enforcement, compared Baseline and Restricted policies, and verified that Kubernetes rejected workloads that violated the selected enforcement level.
+
+This lesson established another important part of Kubernetes security: preventing unsafe workload configurations before they enter the cluster.
+
+## 22.16 Next steps
+
+- Explore Kubernetes service accounts and workload identity.
+- Understand how admission policies complement RBAC and Security Contexts.
+- Explore image security, image scanning and trusted registries.
+- Later, investigate Kubernetes security monitoring and audit logging.
